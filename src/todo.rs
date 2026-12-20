@@ -138,6 +138,16 @@ impl TodoList {
     }
 }
 
+/// One terminal line: `> [x] 1. Titel` (dimmed when done).
+/// Regression: id and title used to be concatenated without a separator.
+pub fn format_todo_line(selected: bool, item: &TodoItem) -> String {
+    let marker = if selected { ">" } else { " " };
+    let mark = if item.done { "[x]" } else { "[ ]" };
+    let style = if item.done { "\x1b[2m" } else { "" };
+    let reset = if item.done { "\x1b[0m" } else { "" };
+    format!("{marker} {mark} {style}{}. {}{reset}", item.id, item.title)
+}
+
 pub fn resolve_path(arg: Option<&str>) -> PathBuf {
     if let Some(p) = arg {
         if !p.is_empty() {
@@ -249,11 +259,7 @@ fn run_interactive(list: &mut TodoList, path: &Path) -> Result<()> {
                 writeln!(out, "  (leer - mit 'a' einen Eintrag anlegen)")?;
             }
             for (i, item) in list.items.iter().enumerate() {
-                let marker = if i == selected { ">" } else { " " };
-                let mark = if item.done { "[x]" } else { "[ ]" };
-                let style = if item.done { "\x1b[2m" } else { "" };
-                writeln!(out, "{marker} {mark} {style}{}{}\x1b[0m", item.id, item.title)?;
-                let _ = item;
+                writeln!(out, "{}", format_todo_line(i == selected, item))?;
             }
             if let Some(text) = &inserting {
                 writeln!(out, "----------------------------------------------------------------")?;
@@ -320,6 +326,16 @@ fn run_interactive(list: &mut TodoList, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_line_has_separators() {
+        // Regression (GUI screenshot): id was glued to the title ("2Interaktive").
+        let item = TodoItem { id: 2, title: "Interaktive Todo-Sidebar rechts".into(), done: false };
+        assert_eq!(format_todo_line(true, &item), "> [ ] 2. Interaktive Todo-Sidebar rechts");
+        let done = TodoItem { done: true, ..item.clone() };
+        let line = format_todo_line(false, &done);
+        assert!(line.contains("[x]") && line.contains("2. Interaktive"), "{line}");
+    }
 
     #[test]
     fn add_toggle_remove_persist() {

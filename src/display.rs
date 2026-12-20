@@ -29,7 +29,32 @@ pub struct ClientStats {
 
 // ---------- pure layout logic (unit-tested) ----------
 
-pub const SIDEBAR_LOGICAL_W: f64 = 260.0;
+pub const SIDEBAR_LOGICAL_W: f64 = 300.0;
+
+/// Truncate a sidebar title with a visible ".." instead of cutting mid-word
+/// at the window edge (regression from GUI screenshot).
+pub fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        return title.to_string();
+    }
+    if max_chars <= 2 {
+        return title.chars().take(max_chars).collect();
+    }
+    let mut s: String = title.chars().take(max_chars - 2).collect();
+    s.push_str("..");
+    s
+}
+
+/// Initial window size (logical px): video fitted into 1600x960 budget
+/// *next to* the sidebar, so the stream area starts at the remote aspect
+/// ratio instead of producing large letterbox bars.
+pub fn initial_window_logical(remote_w: u32, remote_h: u32) -> (f64, f64) {
+    let avail_w = (1600.0 - SIDEBAR_LOGICAL_W).max(320.0);
+    let avail_h = 960.0;
+    let (w, h) = (remote_w.max(2) as f64, remote_h.max(2) as f64);
+    let scale = f64::min(avail_w / w, avail_h / h).min(1.0);
+    (w * scale + SIDEBAR_LOGICAL_W, h * scale)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SidebarLayout {
@@ -246,7 +271,7 @@ impl App {
                 if item.done {
                     fill_rect(&mut buf, bw, bh, bx + edge, by + edge, cb - 2 * edge, cb - 2 * edge, 0x22C55E);
                 }
-                let title: String = item.title.chars().take(max_chars.max(1)).collect();
+                let title = truncate_title(&item.title, max_chars.max(1));
                 let color = if item.done { 0x6B7280 } else { 0xE5E7EB };
                 minifont::draw_text(
                     &mut buf, bw, bh,
@@ -283,14 +308,10 @@ impl App {
 
 impl winit::application::ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-        let (mut w, mut h) = (self.remote_w.max(2), self.remote_h.max(2));
-        // Fit into ~1600x960 logical initially.
-        let scale = f64::min(1600.0 / w as f64, 960.0 / h as f64).min(1.0);
-        w = (w as f64 * scale) as u32;
-        h = (h as f64 * scale) as u32;
+        let (lw, lh) = initial_window_logical(self.remote_w, self.remote_h);
         let attrs = winit::window::Window::default_attributes()
             .with_title("ParsRust Client")
-            .with_inner_size(winit::dpi::LogicalSize::new(w.max(320), h.max(240)));
+            .with_inner_size(winit::dpi::LogicalSize::new(lw.max(320.0), lh.max(240.0)));
         if let Ok(window) = event_loop.create_window(attrs) {
             let window = Arc::new(window);
             if let Some(ctx) = &self.context {
@@ -526,8 +547,8 @@ mod tests {
     #[test]
     fn sidebar_hitbox_scale_2() {
         let (layout, stream_w) = sidebar_layout(1920, 2.0);
-        assert_eq!(layout.sidebar_w, 520);
-        assert_eq!(stream_w, 1400);
+        assert_eq!(layout.sidebar_w, 600);
+        assert_eq!(stream_w, 1320);
         assert_eq!(todo_index_at(1500.0, layout.list_top as f64 + 1.0, 1920, 2.0), Some(0));
         assert_eq!(
             todo_index_at(1500.0, (layout.list_top + layout.row_h + 1) as f64, 1920, 2.0),
@@ -542,6 +563,26 @@ mod tests {
         assert_eq!(l2.sidebar_w, 0);
         assert_eq!(sw2, 400);
         assert_eq!(todo_index_at(350.0, 100.0, 400, 1.0), None);
+    }
+
+    #[test]
+    fn truncate_title_marks_cutoffs() {
+        assert_eq!(truncate_title("Kurz", 10), "Kurz");
+        assert_eq!(truncate_title("HOST-CLIENT VERBINDUNG TESTEN", 10), "HOST-CLI..");
+        assert_eq!(truncate_title("LANGER TITEL HIER", 2), "LA");
+        assert_eq!(truncate_title("LANGER TITEL HIER", 0), "");
+    }
+
+    #[test]
+    fn initial_window_includes_sidebar() {
+        // 720p remote: video unscaled next to the sidebar, no letterbox bars.
+        let (w, h) = initial_window_logical(1280, 720);
+        assert_eq!((w, h), (1280.0 + SIDEBAR_LOGICAL_W, 720.0));
+        // 1080p remote: video scaled into the 1600px budget incl. sidebar.
+        let (w, h) = initial_window_logical(1920, 1080);
+        assert!(w <= 1600.001 && h <= 960.001, "{w}x{h}");
+        let video_w = w - SIDEBAR_LOGICAL_W;
+        assert!((video_w / h - 16.0 / 9.0).abs() < 0.01, "aspect preserved: {video_w}/{h}");
     }
 
     #[test]

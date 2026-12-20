@@ -23,7 +23,11 @@ fn build_encoder(bitrate_bps: u32, fps: u32) -> Result<Encoder> {
         .rate_control_mode(RateControlMode::Bitrate)
         .intra_frame_period(openh264::encoder::IntraFramePeriod::from_num_frames(
             (fps * 2).max(1),
-        ));
+        ))
+        // Screen-content mode rejects these and floods stderr with
+        // ParamValidation warnings on every encoder creation.
+        .adaptive_quantization(false)
+        .background_detection(false);
     Ok(Encoder::with_api_config(OpenH264API::from_source(), config)
         .context("openh264 encoder init")?)
 }

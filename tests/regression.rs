@@ -202,14 +202,14 @@ fn winit_keycode_mapping_samples() {
 //     and 0x0-window layout panic risk. ---
 #[test]
 fn sidebar_layout_across_scales_and_sizes() {
-    // Scale 1.0: nominal 260px sidebar.
+    // Scale 1.0: nominal 300px sidebar.
     let (l, sw) = sidebar_layout(1920, 1.0);
-    assert_eq!(l.sidebar_w, 260);
-    assert_eq!(sw, 1920 - 260);
-    // Scale 2.0: physical 520px (Advisor acceptance case).
+    assert_eq!(l.sidebar_w, 300);
+    assert_eq!(sw, 1920 - 300);
+    // Scale 2.0: physical 600px (Advisor acceptance case).
     let (l, sw) = sidebar_layout(1920, 2.0);
-    assert_eq!(l.sidebar_w, 520);
-    assert_eq!(sw, 1400);
+    assert_eq!(l.sidebar_w, 600);
+    assert_eq!(sw, 1320);
     assert!(l.row_h >= 28, "rows must stay clickable: {}", l.row_h);
     assert_eq!(todo_index_at(1500.0, l.list_top as f64, 1920, 2.0), Some(0));
     // 0x0 minimized window: no panic, no sidebar.
