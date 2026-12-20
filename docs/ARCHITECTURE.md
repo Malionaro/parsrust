@@ -31,6 +31,21 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
 - Display (Main): `FrameReady` → neuestes Frame holen → Redraw. Sidebar-Klicks
   werden lokal konsumiert (Todo togglen) und nie als Remote-Maus gesendet.
 
+## Capture-Backends (`src/capture.rs`)
+
+- **scrap (Default `auto`, Windows)**: persistente DXGI-Duplication.
+  `frame()` liefert `WouldBlock`, wenn sich nichts geändert hat → Host sendet
+  nichts (Stillstand = fast keine CPU, nur der 30/60-fps-Pacing-Schlaf).
+  BGRA-Frames werden mit Stride-Repacking **direkt auf die Zielgröße gesampelt**
+  (kein 4K-Zwischenbild, kein Triangle-Resize). Bei Access-Lost
+  (Moduswechsel/Sperrbildschirm) wird der Capturer neu erstellt statt zu sterben.
+  Forced-Keyframes (Paketverlust) encodieren das gecachte letzte Frame neu.
+- **xcap**: Polling (`capture_image()` pro Tick, immer ein Frame) — Fallback
+  und `--capture xcap`. Downscales laufen über Nearest (Streaming-schonend).
+- Nachweis: `scripts/test-scrap-idle.ps1` — gleicher Desktop, gleiche Session:
+  scrap sendet nur Änderungen (hier 48 Frames/6 s bei animiertem Desktop),
+  xcap pollt voll (95 Frames), CPU 8,3 % vs. 36,2 % eines Kerns (s. Issue #5).
+
 ## Protokoll v1
 
 ### TCP-Control (JSON-Lines, eine Nachricht pro Zeile, max. 64 KiB)

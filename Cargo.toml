@@ -23,6 +23,7 @@ opus = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
+scrap = "0.5"
 
 [dev-dependencies]
 winit = "0.30"

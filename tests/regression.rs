@@ -18,7 +18,7 @@ use std::io::Cursor;
 #[test]
 fn encoder_rebuild_on_dimension_change() {
     let mut src = TestPatternSource::new(128, 96);
-    let f1 = src.next_frame().unwrap().unwrap();
+    let f1 = src.next_frame(false).unwrap().unwrap();
     let mut enc = VideoEncoder::new(2_000_000, 30).unwrap();
     let (b1, k1) = enc.encode(&f1).unwrap();
     assert!(k1);
@@ -41,7 +41,7 @@ fn encoder_rebuild_on_dimension_change() {
 #[test]
 fn capture_dims_are_even_and_consistent() {
     let mut src = TestPatternSource::new(641, 481);
-    let f = src.next_frame().unwrap().unwrap();
+    let f = src.next_frame(false).unwrap().unwrap();
     assert_eq!((src.width(), src.height()), (640, 480));
     assert_eq!((f.width, f.height), (640, 480));
     // Encoder would panic on odd dims via YUVBuffer::new: direct encode must work.
@@ -56,7 +56,7 @@ fn p_frame_chain_decodes_in_order() {
     let mut enc = VideoEncoder::new(2_000_000, 30).unwrap();
     let mut dec = VideoDecoder::new().unwrap();
     for _ in 0..3 {
-        let f = src.next_frame().unwrap().unwrap();
+        let f = src.next_frame(false).unwrap().unwrap();
         let (bytes, _) = enc.encode(&f).unwrap();
         let out = dec.decode(&bytes).expect("every frame in the chain must decode");
         assert_eq!((out.width, out.height), (128, 96));
@@ -266,6 +266,7 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             max_width: 0,
             seconds: 3,
             audio: false,
+            capture: "xcap".into(),
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

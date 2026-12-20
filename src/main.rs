@@ -45,6 +45,9 @@ enum Command {
         /// Audio-Streaming deaktivieren (Standard: an; Testmuster-Host sendet Testton)
         #[arg(long = "no-audio")]
         no_audio: bool,
+        /// Capture-Backend: auto (scrap, Fallback xcap), scrap (DXGI, nur Aenderungen), xcap (Polling)
+        #[arg(long, default_value = "auto")]
+        capture: String,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -89,7 +92,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -100,6 +103,7 @@ fn main() {
                 max_width,
                 seconds,
                 audio: !no_audio,
+                capture,
             })
         }
         Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio } => {

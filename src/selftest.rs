@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 pub fn run() -> Result<()> {
     // 1) Codec roundtrip on synthetic frames (1 IDR + 2 P-frames, reference chain).
     let mut src = TestPatternSource::new(256, 192);
-    let frame1 = src.next_frame()?.context("test pattern frame 1")?;
-    let frame2 = src.next_frame()?.context("test pattern frame 2")?;
-    let frame3 = src.next_frame()?.context("test pattern frame 3")?;
+    let frame1 = src.next_frame(false)?.context("test pattern frame 1")?;
+    let frame2 = src.next_frame(false)?.context("test pattern frame 2")?;
+    let frame3 = src.next_frame(false)?.context("test pattern frame 3")?;
 
     let mut enc = VideoEncoder::new(2_000_000, 30)?;
     let (bytes1, key1) = enc.encode(&frame1)?;

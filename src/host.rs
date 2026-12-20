@@ -2,6 +2,8 @@
 //! remote input applied via enigo on a dedicated reader thread.
 
 use crate::capture::{even, FrameSource, RawFrame, ScreenSource, TestPatternSource};
+#[cfg(windows)]
+use crate::capture::ScrapScreenSource;
 use crate::codec::VideoEncoder;
 use crate::input_host::HostInput;
 use crate::protocol::{
@@ -27,6 +29,8 @@ pub struct HostConfig {
     pub seconds: u64,
     /// Stream audio (Opus) when the client also wants it.
     pub audio: bool,
+    /// Capture backend: "auto" | "scrap" | "xcap".
+    pub capture: String,
 }
 
 struct PinState {
@@ -170,43 +174,79 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
 
 enum Source {
     Screen(ScreenSource),
+    #[cfg(windows)]
+    Scrap(ScrapScreenSource),
     Test(TestPatternSource),
 }
 
 impl FrameSource for Source {
-    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+    fn next_frame(&mut self, force_keyframe: bool) -> Result<Option<RawFrame>> {
         match self {
-            Source::Screen(s) => s.next_frame(),
-            Source::Test(s) => s.next_frame(),
+            Source::Screen(s) => s.next_frame(force_keyframe),
+            #[cfg(windows)]
+            Source::Scrap(s) => s.next_frame(force_keyframe),
+            Source::Test(s) => s.next_frame(force_keyframe),
         }
     }
     fn width(&self) -> u32 {
         match self {
             Source::Screen(s) => s.width(),
+            #[cfg(windows)]
+            Source::Scrap(s) => s.width(),
             Source::Test(s) => s.width(),
         }
     }
     fn height(&self) -> u32 {
         match self {
             Source::Screen(s) => s.height(),
+            #[cfg(windows)]
+            Source::Scrap(s) => s.height(),
             Source::Test(s) => s.height(),
         }
     }
 }
 
 /// Creates the capture source. Returns (source, encode_w, encode_h, input_w, input_h).
-/// Must be called on the thread that will use the source (xcap Monitor is !Send).
-fn make_source(test_pattern: bool, max_width: u32) -> Result<(Source, u32, u32, u32, u32)> {
+/// Must be called on the thread that will use the source (capture handles are !Send).
+fn make_source(
+    test_pattern: bool,
+    max_width: u32,
+    capture: &str,
+) -> Result<(Source, u32, u32, u32, u32)> {
     if test_pattern {
         let s = TestPatternSource::new(1280, 720);
         let (w, h) = (even(s.width()), even(s.height()));
-        Ok((Source::Test(s), w, h, w, h))
-    } else {
+        return Ok((Source::Test(s), w, h, w, h));
+    }
+    fn screen_source(max_width: u32) -> Result<(Source, u32, u32, u32, u32)> {
         let s = ScreenSource::new(max_width)?;
         let (w, h) = (even(s.width()), even(s.height()));
         let (iw, ih) = (s.real_width(), s.real_height());
         Ok((Source::Screen(s), w, h, iw, ih))
     }
+    #[cfg(windows)]
+    {
+        if capture != "xcap" {
+            match ScrapScreenSource::new(max_width) {
+                Ok(s) => {
+                    let (w, h) = (even(s.width()), even(s.height()));
+                    let (iw, ih) = (s.real_width(), s.real_height());
+                    return Ok((Source::Scrap(s), w, h, iw, ih));
+                }
+                Err(e) => {
+                    if capture == "scrap" {
+                        return Err(e).context("scrap capture explicitly requested but unavailable");
+                    }
+                    eprintln!("scrap nicht verfuegbar ({e:#}), Fallback: xcap");
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if capture == "scrap" {
+        anyhow::bail!("scrap capture is Windows-only in v1 (use --capture xcap)");
+    }
+    screen_source(max_width)
 }
 
 fn approve_operator(peer: SocketAddr, auto_accept: bool) -> bool {
@@ -291,6 +331,7 @@ fn handle_session(
     let udp_target = SocketAddr::new(peer.ip(), udp_port);
     let test_pattern = cfg.test_pattern;
     let max_width = cfg.max_width;
+    let capture_backend = cfg.capture.clone();
 
     // The capture source is created INSIDE the send thread: xcap::Monitor is
     // !Send and must never cross a thread boundary. Dims/start go over channels
@@ -309,7 +350,7 @@ fn handle_session(
         let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
         let fps = cfg.fps.max(1);
         std::thread::spawn(move || {
-            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width) {
+            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width, &capture_backend) {
                 Ok(x) => x,
                 Err(e) => {
                     let _ = dims_tx.send(Err(format!("{e:#}")));
@@ -342,10 +383,8 @@ fn handle_session(
                 } else {
                     next_tick = now;
                 }
-                if force2.swap(false, Ordering::SeqCst) {
-                    encoder.force_keyframe();
-                }
-                let frame = match source.next_frame() {
+                let force_keyframe = force2.swap(false, Ordering::SeqCst);
+                let frame = match source.next_frame(force_keyframe) {
                     Ok(Some(f)) => f,
                     Ok(None) => continue,
                     Err(e) => {
@@ -353,6 +392,9 @@ fn handle_session(
                         continue;
                     }
                 };
+                if force_keyframe {
+                    encoder.force_keyframe();
+                }
                 let (bytes, is_key) = match encoder.encode(&frame) {
                     Ok(x) => x,
                     Err(e) => {

@@ -13,12 +13,12 @@
 - [x] Eingaben zurück: Maus (absolut), Buttons, Wheel, Tastatur (enigo/SendInput)
 - [x] Keyframe-Recovery bei Paketverlust (Gate + RequestKeyframe, periodisches IDR)
 - [x] Audio-Streaming (Opus): WASAPI-Loopback -> Opus/UDP -> Client-Wiedergabe (WASAPI), RMS-/A/V-Sync-Messung im Headless-Test
+- [x] Capture via scrap/DXGI statt xcap-Polling: nur geaenderte Frames, Recreate bei Access-Lost, Idle-Nachweis per scripts/test-scrap-idle.ps1
 - [x] Selbsttest + Regressionstests für jeden gefundenen Fehler (`tests/regression.rs`)
 
 ## Offen (Details als GitHub-Issues)
 
 - [ ] Hardware-Encoding NVENC/AMF/QSV
-- [ ] Capture via scrap/DXGI-Duplication statt xcap-Polling (Idle-CPU)
 - [ ] Adaptive Bitrate + FEC
 - [ ] Relative Maus (Raw Input) für FPS-Spiele
 - [ ] Gamepad-Durchleitung (ViGEm)

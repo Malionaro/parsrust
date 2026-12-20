@@ -13,8 +13,10 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
 
 ## Features (v0.1.0)
 
-- **Host**: Bildschirmaufnahme per [xcap](https://crates.io/crates/xcap)
-  (Windows: DXGI Desktop Duplication), H.264-Encoding per
+- **Host**: Bildschirmaufnahme per [scrap](https://crates.io/crates/scrap)
+  (persistente DXGI-Duplication, sendet nur geänderte Frames — bei
+  Stillstand fast keine CPU; `--capture scrap|xcap|auto`, Default `auto`
+  mit xcap-Fallback), H.264-Encoding per
   [openh264](https://crates.io/crates/openh264), UDP-Streaming mit
   Fragmentierung (≤1200 Byte/Paket, MTU-sicher), Burst-Pacing, große
   Socket-Buffer, periodisches IDR + Keyframe-Request bei Verlust.
@@ -124,7 +126,7 @@ ParsRust/
 │   ├── main.rs            # CLI (clap): host | client | todo | selftest
 │   ├── lib.rs             # Modulkarte
 │   ├── protocol.rs        # Wire-Protokoll: TCP-JSON-Lines + UDP-Header, Reassembler
-│   ├── capture.rs         # xcap-Screen-Capture + Testmuster (immer gerade Maße)
+│   ├── capture.rs         # scrap-DXGI (changed-only) + xcap-Polling + Testmuster
 │   ├── codec.rs           # H.264 encode/decode (openh264), Rebuild bei Resize
 │   ├── host.rs            # Host: PIN, Operator-Prompt, Capture->Encode->UDP-Thread
 │   ├── input_host.rs      # Remote-Input per enigo anwenden (Release-All-sicher)

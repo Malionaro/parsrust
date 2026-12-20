@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip() {
         let mut src = TestPatternSource::new(128, 96);
-        let frame = src.next_frame().unwrap().unwrap();
+        let frame = src.next_frame(false).unwrap().unwrap();
         let mut enc = VideoEncoder::new(2_000_000, 30).unwrap();
         let (bytes, is_key) = enc.encode(&frame).unwrap();
         assert!(!bytes.is_empty());
@@ -140,7 +140,7 @@ mod tests {
         assert!(distinct.len() > 4, "decoded frame looks degenerate: {distinct:?}");
 
         // Second (delta) frame also decodes, keyframe flag is a plain bool via scanner.
-        let frame2 = src.next_frame().unwrap().unwrap();
+        let frame2 = src.next_frame(false).unwrap().unwrap();
         let (bytes2, _) = enc.encode(&frame2).unwrap();
         assert!(dec.decode(&bytes2).is_some());
     }

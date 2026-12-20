@@ -22,11 +22,99 @@ pub fn even(v: u32) -> u32 {
     (v & !1).max(2)
 }
 
-/// Not `Send`: the xcap-backed source must be created and used on one thread.
+/// Not `Send`: capture-backed sources must be created and used on one thread.
 pub trait FrameSource {
-    fn next_frame(&mut self) -> Result<Option<RawFrame>>;
+    /// Next frame, or `Ok(None)` when there is nothing new to send right now
+    /// (changed-only backends on a static desktop). `force_keyframe` asks the
+    /// source to return a frame even unchanged (host re-encodes it as IDR) —
+    /// polling sources ignore it and always return a fresh frame.
+    fn next_frame(&mut self, force_keyframe: bool) -> Result<Option<RawFrame>>;
     fn width(&self) -> u32;
     fn height(&self) -> u32;
+}
+
+/// Negotiated encode size for a real display size (`max_width` 0 = native).
+pub fn encode_dims(real_w: u32, real_h: u32, max_width: u32) -> (u32, u32) {
+    if max_width > 0 && real_w > max_width {
+        (even(max_width), even(real_h * max_width / real_w.max(1)))
+    } else {
+        (even(real_w), even(real_h))
+    }
+}
+
+/// Scale/crop a captured image to the negotiated encode size. Single source
+/// of truth for xcap and scrap so `width()/height()` always match frames.
+fn fit_image(
+    img: image::RgbaImage,
+    max_width: u32,
+    target_w: u32,
+    target_h: u32,
+) -> image::RgbaImage {
+    // Nearest-neighbor for downscales: streaming favors speed over filter
+    // quality (a Triangle resize of a 4K source costs tens of ms/frame and
+    // dominated the idle-CPU measurement - see scripts/test-scrap-idle.ps1).
+    let (mut w, mut h) = (img.width(), img.height());
+    let img = if max_width > 0 && w > max_width {
+        h = h * max_width / w;
+        w = max_width;
+        image::imageops::resize(&img, w, h, image::imageops::FilterType::Nearest)
+    } else {
+        img
+    };
+    let (ew, eh) = (even(w), even(h));
+    let img = if img.width() != ew || img.height() != eh {
+        image::imageops::crop_imm(&img, 0, 0, ew, eh).to_image()
+    } else {
+        img
+    };
+    if img.width() != target_w || img.height() != target_h {
+        image::imageops::resize(&img, target_w, target_h, image::imageops::FilterType::Nearest)
+    } else {
+        img
+    }
+}
+
+/// Repack a scrap BGRA frame (rows may be stride-padded) to tight RGBA,
+/// sampling directly to the destination size (nearest neighbor). Avoids
+/// materializing a full 4K RGBA intermediate just to downscale it.
+pub fn bgra_frame_to_rgba_scaled(
+    frame: &[u8],
+    stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dst_w * dst_h * 4);
+    for dy in 0..dst_h {
+        let sy = (dy * src_h / dst_h.max(1)).min(src_h.saturating_sub(1));
+        let row = &frame[sy * stride..];
+        for dx in 0..dst_w {
+            let sx = (dx * src_w / dst_w.max(1)).min(src_w.saturating_sub(1));
+            let i = sx * 4;
+            out.push(row[i + 2]);
+            out.push(row[i + 1]);
+            out.push(row[i]);
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// Repack a scrap BGRA frame (rows may be stride-padded) to tight RGBA.
+pub fn bgra_frame_to_rgba(frame: &[u8], stride: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &frame[y * stride..];
+        for x in 0..w {
+            let i = x * 4;
+            out.push(row[i + 2]); // R
+            out.push(row[i + 1]); // G
+            out.push(row[i]); // B
+            out.push(255);
+        }
+    }
+    out
 }
 
 /// Real screen via xcap (DXGI Desktop Duplication on Windows).
@@ -56,22 +144,15 @@ impl ScreenSource {
             .into_iter()
             .find(|m| m.is_primary().unwrap_or(false))
             .context("xcap: no primary monitor")?;
-        let mut w = monitor.width().unwrap_or(1920);
-        let mut h = monitor.height().unwrap_or(1080);
-        let (real_width, real_height) = (w, h);
-        if max_width > 0 && w > max_width {
-            h = even(h * max_width / w);
-            w = even(max_width);
-        } else {
-            w = even(w);
-            h = even(h);
-        }
+        let real_width = monitor.width().unwrap_or(1920);
+        let real_height = monitor.height().unwrap_or(1080);
+        let (w, h) = encode_dims(real_width, real_height, max_width);
         Ok(Self { monitor, max_width, width: w, height: h, real_width, real_height })
     }
 }
 
 impl FrameSource for ScreenSource {
-    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+    fn next_frame(&mut self, _force_keyframe: bool) -> Result<Option<RawFrame>> {
         let img = match self.monitor.capture_image() {
             Ok(img) => img,
             Err(e) => {
@@ -80,33 +161,135 @@ impl FrameSource for ScreenSource {
                 return Ok(None);
             }
         };
-        let (mut w, mut h) = (img.width(), img.height());
-        let img = if self.max_width > 0 && w > self.max_width {
-            h = h * self.max_width / w;
-            w = self.max_width;
-            image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-        let (w, h) = (even(w), even(h));
-        let img = if img.width() != w || img.height() != h {
-            image::imageops::crop_imm(&img, 0, 0, w, h).to_image()
-        } else {
-            img
-        };
-        // Single source of truth: frames always match the cached width()/height()
-        // that the host negotiated in Welcome (mode changes mid-session are rescaled).
-        let img = if img.width() != self.width || img.height() != self.height {
-            image::imageops::resize(
-                &img,
-                self.width,
-                self.height,
-                image::imageops::FilterType::Triangle,
-            )
-        } else {
-            img
-        };
+        // Frames always match the cached width()/height() negotiated in Welcome.
+        let img = fit_image(img, self.max_width, self.width, self.height);
         Ok(Some(RawFrame::new(self.width, self.height, img.into_raw())))
+    }
+    fn width(&self) -> u32 {
+        self.width
+    }
+    fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+/// Real screen via scrap: persistent DXGI Desktop Duplication handle that
+/// only yields frames when the desktop changed (`WouldBlock` otherwise) —
+/// no polling, near-zero idle CPU, and the host sends nothing on a static
+/// desktop. Forced keyframes re-encode the cached last frame.
+#[cfg(windows)]
+pub struct ScrapScreenSource {
+    capturer: scrap::Capturer,
+    max_width: u32,
+    width: u32,
+    height: u32,
+    real_width: u32,
+    real_height: u32,
+    last_frame: Option<RawFrame>,
+    errors: u64,
+}
+
+#[cfg(windows)]
+impl ScrapScreenSource {
+    pub fn new(max_width: u32) -> Result<Self> {
+        let display = scrap::Display::primary().context("scrap: no primary display")?;
+        let capturer = scrap::Capturer::new(display).context("scrap: capturer init")?;
+        let real_width = capturer.width() as u32;
+        let real_height = capturer.height() as u32;
+        let (width, height) = encode_dims(real_width, real_height, max_width);
+        Ok(Self {
+            capturer,
+            max_width,
+            width,
+            height,
+            real_width,
+            real_height,
+            last_frame: None,
+            errors: 0,
+        })
+    }
+
+    /// Native monitor size (before downscaling): space for absolute mouse input.
+    pub fn real_width(&self) -> u32 {
+        self.real_width
+    }
+    pub fn real_height(&self) -> u32 {
+        self.real_height
+    }
+
+    fn recreate(&mut self) -> Result<()> {
+        let display = scrap::Display::primary().context("scrap: no primary display on recreate")?;
+        self.capturer = scrap::Capturer::new(display).context("scrap: capturer recreate")?;
+        self.real_width = self.capturer.width() as u32;
+        self.real_height = self.capturer.height() as u32;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl FrameSource for ScrapScreenSource {
+    fn next_frame(&mut self, force_keyframe: bool) -> Result<Option<RawFrame>> {
+        match self.capturer.frame() {
+            Ok(frame) => {
+                // Cached real dims (frame() mutably borrows the capturer);
+                // refreshed in recreate() after mode changes.
+                let (w, h) = (self.real_width as usize, self.real_height as usize);
+                if w == 0 || h == 0 {
+                    return Ok(None);
+                }
+                let stride = frame.len() / h;
+                if stride < w * 4 || frame.len() < stride * h {
+                    return Ok(None);
+                }
+                // Sample BGRA straight to the negotiated encode size:
+                // no full-resolution RGBA intermediate, no Triangle resize.
+                let rgba = bgra_frame_to_rgba_scaled(
+                    &frame,
+                    stride,
+                    w,
+                    h,
+                    self.width as usize,
+                    self.height as usize,
+                );
+                let raw = RawFrame::new(self.width, self.height, rgba);
+                self.last_frame = Some(raw.clone());
+                Ok(Some(raw))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Desktop unchanged. On a forced keyframe, hand back the
+                // cached frame so the host can re-encode it as IDR.
+                if force_keyframe {
+                    if let Some(cached) = &self.last_frame {
+                        return Ok(Some(cached.clone()));
+                    }
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                // Access lost (mode change, lock screen, monitor hotplug):
+                // recreate the duplication handle instead of dying.
+                self.errors += 1;
+                if self.errors <= 3 || self.errors % 100 == 0 {
+                    eprintln!("scrap frame error (recreate #{}): {e}", self.errors);
+                }
+                match self.recreate() {
+                    Ok(()) => {
+                        if force_keyframe {
+                            if let Some(cached) = &self.last_frame {
+                                return Ok(Some(cached.clone()));
+                            }
+                        }
+                        Ok(None)
+                    }
+                    Err(re) => {
+                        if self.errors <= 3 {
+                            eprintln!("scrap recreate failed: {re:#}");
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+        }
     }
     fn width(&self) -> u32 {
         self.width
@@ -131,7 +314,7 @@ impl TestPatternSource {
 }
 
 impl FrameSource for TestPatternSource {
-    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+    fn next_frame(&mut self, _force_keyframe: bool) -> Result<Option<RawFrame>> {
         let (w, h) = (self.width as usize, self.height as usize);
         let f = self.frame;
         self.frame = self.frame.wrapping_add(1);
@@ -182,9 +365,70 @@ mod tests {
     #[test]
     fn test_pattern_even_and_opaque() {
         let mut s = TestPatternSource::new(641, 481);
-        let f = s.next_frame().unwrap().unwrap();
+        let f = s.next_frame(false).unwrap().unwrap();
         assert_eq!((f.width, f.height), (640, 480));
         assert_eq!(f.rgba.len(), 640 * 480 * 4);
         assert!(f.rgba.chunks(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn bgra_repack_with_stride_padding() {
+        // 2x2 BGRA, stride 12 (4 bytes padding per row).
+        let frame: Vec<u8> = vec![
+            10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99, // row 0 + pad
+            70, 80, 90, 0, 100, 110, 120, 0, 88, 88, 88, 88, // row 1 + pad
+        ];
+        let rgba = bgra_frame_to_rgba(&frame, 12, 2, 2);
+        assert_eq!(
+            rgba,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, // R,G,B,A
+                90, 80, 70, 255, 120, 110, 100, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn bgra_scaled_downsample_picks_nearest() {
+        // 4x1 BGRA -> 2x1: picks source pixels 0 and 2.
+        let frame: Vec<u8> = vec![
+            1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0,
+        ];
+        let rgba = bgra_frame_to_rgba_scaled(&frame, 16, 4, 1, 2, 1);
+        assert_eq!(rgba, vec![3, 2, 1, 255, 9, 8, 7, 255]);
+        // Identity size == plain repack.
+        assert_eq!(
+            bgra_frame_to_rgba_scaled(&frame, 16, 4, 1, 4, 1),
+            bgra_frame_to_rgba(&frame, 16, 4, 1)
+        );
+    }
+
+    #[test]
+    fn encode_dims_cases() {
+        assert_eq!(encode_dims(3840, 1080, 1920), (1920, 540));
+        assert_eq!(encode_dims(1920, 1080, 0), (1920, 1080));
+        assert_eq!(encode_dims(641, 481, 0), (640, 480));
+        assert_eq!(encode_dims(1280, 720, 1920), (1280, 720));
+    }
+
+    /// Regression (Issue #5): scrap source must construct gracefully (real
+    /// display here, Err on headless CI) and never panic on next_frame.
+    #[cfg(windows)]
+    #[test]
+    fn scrap_source_constructs_gracefully() {
+        match ScrapScreenSource::new(1920) {
+            Ok(mut s) => {
+                assert_eq!(s.width() % 2, 0);
+                assert_eq!(s.height() % 2, 0);
+                // Changed-only: Ok(None) on a static desktop is legitimate,
+                // Ok(Some) with negotiated dims is too. Panic/Err is not.
+                let r = s.next_frame(false);
+                assert!(r.is_ok(), "next_frame must not Err: {r:?}");
+                if let Ok(Some(f)) = &r {
+                    assert_eq!((f.width, f.height), (s.width(), s.height()));
+                }
+            }
+            Err(_) => { /* headless machine without displays: graceful */ }
+        }
     }
 }
