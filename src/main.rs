@@ -1,0 +1,117 @@
+//! ParsRust CLI entry point. All logic lives in the `parsrust` library (src/lib.rs).
+
+use clap::{Parser, Subcommand};
+use parsrust::protocol::DEFAULT_PORT;
+
+#[derive(Parser)]
+#[command(
+    name = "parsrust",
+    version,
+    about = "ParsRust - Open-Source-Parsec-Alternative in Rust: Remote-Desktop-Streaming (Host + Client)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Host: Bildschirm capturen, H.264 encodieren, per UDP an den Client streamen (PIN + TCP-Control).
+    Host {
+        /// Listen-Adresse (TCP-Control + UDP-Video, gleiche Portnummer)
+        #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_PORT}"))]
+        listen: String,
+        /// PIN (leer = automatisch generieren und anzeigen)
+        #[arg(long, default_value = "")]
+        pin: String,
+        /// Operator-Prompt ueberspringen (UNSAFE Dev-Modus, nur fuer Tests)
+        #[arg(long)]
+        auto_accept: bool,
+        /// Ziel-Framerate
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Bitrate in Mbit/s
+        #[arg(long, default_value_t = 10)]
+        bitrate_mbps: u32,
+        /// Testmuster streamen statt echter Bildschirmaufnahme (fuer Tests/CI)
+        #[arg(long)]
+        test_pattern: bool,
+        /// Maximale Capture-Breite (0 = nativ)
+        #[arg(long, default_value_t = 1920)]
+        max_width: u32,
+        /// Nach N Sekunden beenden (0 = endlos, fuer automatische Tests)
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
+    /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
+    Client {
+        /// Host-Adresse, z.B. 192.168.1.42:47990 (Port optional, Default 47990)
+        #[arg(long)]
+        host: String,
+        /// PIN vom Host (leer = interaktiv fragen)
+        #[arg(long, default_value = "")]
+        pin: String,
+        /// Gewuenschte Framerate
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Gewuenschte Bitrate in Mbit/s
+        #[arg(long, default_value_t = 10)]
+        bitrate_mbps: u32,
+        /// Kein Fenster: nur decodieren + zaehlen (fuer Tests)
+        #[arg(long)]
+        headless: bool,
+        /// Headless: ersten decodierten Frame als PNG speichern
+        #[arg(long)]
+        save_frame: Option<String>,
+        /// Headless-Laufzeit in Sekunden (0 = bis Abbruch)
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+        /// Todo-Datei (Sidebar). Default: %APPDATA%\ParsRust\todos.json bzw. PARSRUST_TODO_FILE
+        #[arg(long)]
+        todo_file: Option<String>,
+    },
+    /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
+    Todo {
+        /// Todo-Datei (JSON)
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Selbsttest: Codec-Roundtrip + Fragmentierung + UDP-Loopback, ohne Fenster/Capture.
+    Selftest,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds } => {
+            parsrust::host::run_host(parsrust::host::HostConfig {
+                listen,
+                pin,
+                auto_accept,
+                fps,
+                bitrate_mbps,
+                test_pattern,
+                max_width,
+                seconds,
+            })
+        }
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file } => {
+            parsrust::client::run_client(parsrust::client::ClientConfig {
+                host,
+                pin,
+                fps,
+                bitrate_mbps,
+                headless,
+                save_frame: save_frame.map(std::path::PathBuf::from),
+                seconds,
+                todo_file,
+            })
+        }
+        Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),
+        Command::Selftest => parsrust::selftest::run(),
+    };
+    if let Err(e) = result {
+        eprintln!("Fehler: {e:#}");
+        std::process::exit(1);
+    }
+}

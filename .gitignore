@@ -1,0 +1,7 @@
+/target/
+.parsrust/
+*.png
+!docs/*.png
+.DS_Store
+Thumbs.db
+*.log

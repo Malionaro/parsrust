@@ -1,0 +1,28 @@
+# ParsRust Todo
+
+> Repo-Roadmap (in GitHub sichtbar). Die **Laufzeit-Todos** der App liegen
+> separat in `%APPDATA%\ParsRust\todos.json` und werden interaktiv verwaltet:
+> `parsrust todo` (Terminal) und die Sidebar rechts im Client-Fenster
+> (Klick = togglen). Beide nutzen denselben Datenbestand.
+
+## Erledigt
+
+- [x] Host-Client Verbindung testen (Loopback + LAN, PIN-Handshake)
+- [x] Interaktive Todo-Sidebar rechts (Client-Fenster + `parsrust todo`)
+- [x] H.264-Streaming: Capture (xcap/DXGI) -> openh264 -> UDP-Fragmente -> Decode -> Fenster
+- [x] Eingaben zurück: Maus (absolut), Buttons, Wheel, Tastatur (enigo/SendInput)
+- [x] Keyframe-Recovery bei Paketverlust (Gate + RequestKeyframe, periodisches IDR)
+- [x] Selbsttest + Regressionstests für jeden gefundenen Fehler (`tests/regression.rs`)
+
+## Offen (Details als GitHub-Issues)
+
+- [ ] Audio-Streaming (Opus) aufnehmen
+- [ ] Hardware-Encoding NVENC/AMF/QSV
+- [ ] Capture via scrap/DXGI-Duplication statt xcap-Polling (Idle-CPU)
+- [ ] Adaptive Bitrate + FEC
+- [ ] Relative Maus (Raw Input) für FPS-Spiele
+- [ ] Gamepad-Durchleitung (ViGEm)
+- [ ] Cursor-Form/Metadaten synchronisieren (DXGI liefert keinen Cursor)
+- [ ] Verschlüsselte Verbindung (TLS/Noise, Protokoll v2)
+- [ ] Auto-Erkennung im LAN (mDNS)
+- [ ] Multi-Monitor-Auswahl + Fenster-/Auflösungswechsel zur Laufzeit

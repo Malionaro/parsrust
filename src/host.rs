@@ -1,0 +1,437 @@
+//! ParsRust host: PIN handshake (TCP) + screen capture -> H.264 -> UDP video,
+//! remote input applied via enigo on a dedicated reader thread.
+
+use crate::capture::{even, FrameSource, RawFrame, ScreenSource, TestPatternSource};
+use crate::codec::VideoEncoder;
+use crate::input_host::HostInput;
+use crate::protocol::{
+    fragment, write_msg, ControlMsg, MsgReader, DEFAULT_PORT,
+};
+use anyhow::{Context, Result};
+use std::io::{BufRead, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub listen: String,
+    pub pin: String,
+    /// Skip the operator approval prompt (unsafe dev mode, for tests/scripts).
+    pub auto_accept: bool,
+    pub fps: u32,
+    pub bitrate_mbps: u32,
+    pub test_pattern: bool,
+    pub max_width: u32,
+    pub seconds: u64,
+}
+
+struct PinState {
+    pin: String,
+    wrong_attempts: u32,
+}
+
+fn pseudo_random_u64() -> u64 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn generate_pin(state: &Arc<Mutex<PinState>>) -> String {
+    let pin = format!("{:06}", pseudo_random_u64() % 1_000_000);
+    let mut s = state.lock().unwrap();
+    s.pin = pin.clone();
+    s.wrong_attempts = 0;
+    pin
+}
+
+fn local_ip() -> String {
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(_) => return "127.0.0.1".into(),
+    };
+    if sock.connect("8.8.8.8:80").is_ok() {
+        if let Ok(addr) = sock.local_addr() {
+            return addr.ip().to_string();
+        }
+    }
+    "127.0.0.1".into()
+}
+
+pub fn bind_udp() -> Result<UdpSocket> {
+    // Best-effort large buffers: IDR bursts are hundreds of packets.
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
+        .context("udp socket create")?;
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    sock.bind(&SocketAddr::from(([0u8, 0, 0, 0], 0)).into()).context("udp bind")?;
+    Ok(sock.into())
+}
+
+pub fn run_host(cfg: HostConfig) -> Result<()> {
+    let listener = TcpListener::bind(&cfg.listen)
+        .with_context(|| format!("cannot bind {}", cfg.listen))?;
+    listener.set_nonblocking(true).ok();
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
+    let ip = local_ip();
+
+    let pin_state = Arc::new(Mutex::new(PinState { pin: String::new(), wrong_attempts: 0 }));
+    let initial_pin = if cfg.pin.is_empty() {
+        generate_pin(&pin_state)
+    } else {
+        pin_state.lock().unwrap().pin = cfg.pin.clone();
+        cfg.pin.clone()
+    };
+
+    println!("ParsRust Host (open-source Parsec-Alternative)");
+    println!("  Adresse : {ip}:{port}   (auch 127.0.0.1:{port} lokal)");
+    println!("  PIN     : {initial_pin}");
+    println!("  Stream  : {} fps, {} Mbit/s, H.264/UDP, max. Breite {}", cfg.fps, cfg.bitrate_mbps, if cfg.max_width == 0 { "nativ".into() } else { cfg.max_width.to_string() });
+    if cfg.test_pattern {
+        println!("  Quelle  : TESTMUSTER (kein echtes Capture)");
+    }
+    if cfg.auto_accept {
+        println!("  WARNUNG : --auto-accept aktiv (kein Operator-Prompt, nur fuer Tests!)");
+    }
+    println!("  Client  : parsrust client --host {ip}:{port} --pin {initial_pin}");
+    println!("  ACHTUNG : Verkehr ist UNVERSCHLUESSELT - nur im vertrauten LAN nutzen, nicht ins Internet!");
+    std::io::stdout().flush().ok();
+
+    let busy = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    loop {
+        if cfg.seconds > 0 && start.elapsed().as_secs() >= cfg.seconds {
+            println!("Host: Zeitlimit erreicht, beende.");
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                // Windows: accepted sockets inherit the listener's non-blocking
+                // mode. Force blocking or every read returns WouldBlock instantly
+                // (regression: session died after the first frame).
+                let _ = stream.set_nonblocking(false);
+                if busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    let mut s = stream;
+                    let _ = write_msg(&mut s, &ControlMsg::Reject {
+                        message: "Host ist bereits mit einem Client verbunden (busy)".into(),
+                    });
+                    continue;
+                }
+                let cfg2 = cfg.clone();
+                let pin_state2 = pin_state.clone();
+                let busy2 = busy.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_session(stream, peer, &cfg2, &pin_state2) {
+                        eprintln!("Session beendet mit Fehler: {e:#}");
+                    }
+                    busy2.store(false, Ordering::SeqCst);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                eprintln!("accept-Fehler: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Source {
+    Screen(ScreenSource),
+    Test(TestPatternSource),
+}
+
+impl FrameSource for Source {
+    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        match self {
+            Source::Screen(s) => s.next_frame(),
+            Source::Test(s) => s.next_frame(),
+        }
+    }
+    fn width(&self) -> u32 {
+        match self {
+            Source::Screen(s) => s.width(),
+            Source::Test(s) => s.width(),
+        }
+    }
+    fn height(&self) -> u32 {
+        match self {
+            Source::Screen(s) => s.height(),
+            Source::Test(s) => s.height(),
+        }
+    }
+}
+
+/// Creates the capture source. Returns (source, encode_w, encode_h, input_w, input_h).
+/// Must be called on the thread that will use the source (xcap Monitor is !Send).
+fn make_source(test_pattern: bool, max_width: u32) -> Result<(Source, u32, u32, u32, u32)> {
+    if test_pattern {
+        let s = TestPatternSource::new(1280, 720);
+        let (w, h) = (even(s.width()), even(s.height()));
+        Ok((Source::Test(s), w, h, w, h))
+    } else {
+        let s = ScreenSource::new(max_width)?;
+        let (w, h) = (even(s.width()), even(s.height()));
+        let (iw, ih) = (s.real_width(), s.real_height());
+        Ok((Source::Screen(s), w, h, iw, ih))
+    }
+}
+
+fn approve_operator(peer: SocketAddr, auto_accept: bool) -> bool {
+    if auto_accept {
+        return true;
+    }
+    print!("Verbindung von {peer} anfragen. Annehmen? [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(_) => {
+            let a = line.trim().to_ascii_lowercase();
+            a == "y" || a == "yes" || a == "j" || a == "ja"
+        }
+        Err(_) => false,
+    }
+}
+
+fn handle_session(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    cfg: &HostConfig,
+    pin_state: &Arc<Mutex<PinState>>,
+) -> Result<()> {
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+
+    let mut reader = MsgReader::new(stream.try_clone()?);
+    let hello = match reader.read_msg() {
+        Some(ControlMsg::Hello { pin, udp_port, .. }) => (pin, udp_port),
+        _ => {
+            let _ = write_msg(&mut stream, &ControlMsg::Reject { message: "Erwartet: hello".into() });
+            anyhow::bail!("ungueltiges Handshake von {peer}");
+        }
+    };
+    let (pin, udp_port) = hello;
+
+    // PIN check (global attempt limit: 5 wrong = new PIN).
+    let pin_ok = {
+        let s = pin_state.lock().unwrap();
+        pin == s.pin
+    };
+    if !pin_ok {
+        let mut new_pin_msg = None;
+        {
+            let mut s = pin_state.lock().unwrap();
+            s.wrong_attempts += 1;
+            if s.wrong_attempts >= 5 {
+                s.pin = format!("{:06}", pseudo_random_u64() % 1_000_000);
+                s.wrong_attempts = 0;
+                new_pin_msg = Some(s.pin.clone());
+            }
+        }
+        let _ = write_msg(&mut stream, &ControlMsg::Reject {
+            message: "Falsche PIN".into(),
+        });
+        if let Some(p) = new_pin_msg {
+            println!("5 Fehlversuche: neue PIN: {p}");
+        }
+        anyhow::bail!("falsche PIN von {peer} (kein PIN-Wert geloggt)");
+    }
+
+    if !approve_operator(peer, cfg.auto_accept) {
+        let _ = write_msg(&mut stream, &ControlMsg::Reject {
+            message: "Operator hat abgelehnt".into(),
+        });
+        anyhow::bail!("Verbindung von {peer} abgelehnt");
+    }
+
+    stream.set_read_timeout(None).ok();
+
+    let session_id = (pseudo_random_u64() >> 32) as u32 | 1;
+    let session = format!("{:016x}", pseudo_random_u64());
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let force_key = Arc::new(AtomicBool::new(true));
+    let frames_sent = Arc::new(AtomicU64::new(0));
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+
+    let udp = bind_udp()?;
+    let udp_target = SocketAddr::new(peer.ip(), udp_port);
+    let test_pattern = cfg.test_pattern;
+    let max_width = cfg.max_width;
+
+    // The capture source is created INSIDE the send thread: xcap::Monitor is
+    // !Send and must never cross a thread boundary. Dims/start go over channels
+    // so Welcome is sent before the first video packet.
+    let (dims_tx, dims_rx) =
+        std::sync::mpsc::channel::<std::result::Result<(u32, u32, u32, u32), String>>();
+    let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+
+    // Send thread: capture -> encode -> fragment -> UDP.
+    let send_handle = {
+        let stop2 = stop.clone();
+        let force2 = force_key.clone();
+        let frames2 = frames_sent.clone();
+        let bytes2 = bytes_sent.clone();
+        let writer2 = writer.clone();
+        let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
+        let fps = cfg.fps.max(1);
+        std::thread::spawn(move || {
+            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width) {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = dims_tx.send(Err(format!("{e:#}")));
+                    stop2.store(true, Ordering::SeqCst);
+                    return;
+                }
+            };
+            if dims_tx.send(Ok((enc_w, enc_h, _iw, _ih))).is_err() {
+                return;
+            }
+            if start_rx.recv().is_err() {
+                return;
+            }
+            let mut encoder = match VideoEncoder::new(bitrate, fps) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Encoder-Init fehlgeschlagen: {e:#}");
+                    stop2.store(true, Ordering::SeqCst);
+                    return;
+                }
+            };
+            let mut frame_id: u32 = 0;
+            let session_start = Instant::now();
+            let mut next_tick = Instant::now();
+            while !stop2.load(Ordering::SeqCst) {
+                next_tick += Duration::from_millis(1000 / fps as u64);
+                let now = Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else {
+                    next_tick = now;
+                }
+                if force2.swap(false, Ordering::SeqCst) {
+                    encoder.force_keyframe();
+                }
+                let frame = match source.next_frame() {
+                    Ok(Some(f)) => f,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("Capture-Fehler (weiter): {e:#}");
+                        continue;
+                    }
+                };
+                let (bytes, is_key) = match encoder.encode(&frame) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("Encode-Fehler (weiter): {e:#}");
+                        continue;
+                    }
+                };
+                if bytes.is_empty() {
+                    continue;
+                }
+                frame_id = frame_id.wrapping_add(1);
+                let ts = session_start.elapsed().as_millis() as u64;
+                let packets = fragment(session_id, frame_id, ts, frame.width, frame.height, is_key, &bytes);
+                let mut failed = false;
+                for (i, p) in packets.iter().enumerate() {
+                    // Burst pacing: at most 64 packets per millisecond.
+                    if i > 0 && i % 64 == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    match udp.send_to(p, udp_target) {
+                        Ok(n) => {
+                            bytes2.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            eprintln!("UDP send fehlgeschlagen: {e}");
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    break;
+                }
+                let sent = frames2.fetch_add(1, Ordering::Relaxed) + 1;
+                if sent % (fps as u64 * 2).max(1) == 0 {
+                    let stats = ControlMsg::Stats {
+                        fps: fps as f32,
+                        frames_sent: sent,
+                        bytes_sent: bytes2.load(Ordering::Relaxed),
+                    };
+                    if let Ok(mut w) = writer2.lock() {
+                        let _ = write_msg(&mut w, &stats);
+                    }
+                }
+            }
+        })
+    };
+
+    // Dims from the send thread -> Welcome -> start signal.
+    let (width, height, input_w, input_h) = match dims_rx.recv() {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => anyhow::bail!("Capture-Quelle nicht verfuegbar: {e}"),
+        Err(_) => anyhow::bail!("Send-Thread beendet vor Sitzungsstart"),
+    };
+    write_msg(&mut writer.lock().unwrap(), &ControlMsg::Welcome {
+        session,
+        session_id,
+        width,
+        height,
+        fps: cfg.fps,
+    })?;
+    let _ = start_tx.send(());
+    println!("Session aktiv mit {peer}: {width}x{height} @ {} fps", cfg.fps);
+
+    // Input thread (this thread): TCP reader -> enigo.
+    let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
+    loop {
+        match reader.read_msg_result() {
+            Ok(Some(msg)) => match msg {
+                ControlMsg::Input { event } => {
+                    if let Some(hi) = host_input.as_mut() {
+                        hi.apply(&event);
+                    }
+                }
+                ControlMsg::RequestKeyframe => force_key.store(true, Ordering::SeqCst),
+                ControlMsg::Reject { .. } | ControlMsg::Welcome { .. } | ControlMsg::Hello { .. } => {}
+                ControlMsg::Stats { .. } => {}
+            },
+            Ok(None) => {
+                eprintln!("Host: TCP-EOF von {peer} (Client getrennt)");
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // Defensive: a timeout is not a disconnect.
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => {
+                eprintln!("Host: TCP-Lesefehler {e} (kind={:?})", e.kind());
+                break;
+            }
+        }
+    }
+    if let Some(hi) = host_input.as_mut() {
+        hi.release_all();
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = send_handle.join();
+    println!("Session mit {peer} beendet ({} Frames gesendet).", frames_sent.load(Ordering::Relaxed));
+
+    // One-time PIN: rotate after every successful session.
+    let new_pin = generate_pin(pin_state);
+    println!("Neue PIN fuer die naechste Verbindung: {new_pin}");
+    println!("  Client  : parsrust client --host {ip}:{port} --pin {new_pin}", ip = local_ip(), port = cfg.listen.rsplit(':').next().unwrap_or("47990"));
+    Ok(())
+}

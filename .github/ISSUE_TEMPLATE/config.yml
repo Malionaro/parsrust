@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Sicherheitshinweis lesen (LAN-only, unverschlüsselt)
+    url: https://github.com/Malionaro/parsrust/blob/main/README.md#sicherheit
+    about: "ParsRust v1 ist unverschlüsselt und nur für vertraute LANs gedacht."

@@ -1,0 +1,106 @@
+# ParsRust — Architektur & Protokoll
+
+## Threading-Modell (std::threads, kein Tokio)
+
+Tokio wurde bewusst vermieden: winit braucht den Main-Thread, DXGI/Enigo sind
+blockierende Windows-APIs, und die Socket-Zahl ist winzig. Ein async-Rewrite
+bleibt möglich, ist für v1 aber unnötige Komplexität.
+
+**Host** (`src/host.rs`)
+- Main/Accept-Loop: `TcpListener` (nonblocking gepollt, damit `--seconds`
+  greift). Windows vererbt den Nonblocking-Modus an akzeptierte Sockets —
+  deshalb wird jeder akzeptierte Stream explizit `set_nonblocking(false)`
+  gesetzt (Regressionstest: `host_accepted_socket_is_blocking_not_wouldblock`).
+- Session-Thread (pro Verbindung, max. eine aktiv): Handshake, Operator-Prompt,
+  TCP-Reader → `HostInput` (enigo, besitzt den Handle exklusiv).
+- Send-Thread: erstellt die Capture-Quelle **in sich selbst**
+  (xcap `Monitor` ist `!Send` und darf keine Thread-Grenze überschreiten),
+  meldet Maße per Channel an den Session-Thread (für `Welcome`), wartet auf
+  das Start-Signal und taktet dann Capture → Encode → Fragmentierung → UDP
+  mit Burst-Pacing (max. 64 Pakete/ms).
+
+**Client** (`src/client.rs`, `src/display.rs`)
+- Main-Thread: zuerst `EventLoop` erzeugen (damit der Decode-Thread per
+  `EventLoopProxy` wecken kann), Handshake, dann winit-Loop.
+- UDP-Thread: Receive → Reassemble → Decode → Latest-Slot
+  (`Arc<Mutex<Option<RawFrame>>>`, immer nur neuestes Frame) + Proxy-Event.
+  Keyframe-Requests, wenn >1 s kein Frame fertig wurde (Throttle 500 ms).
+- TCP-Reader-Thread: Host-Stats + Disconnect-Erkennung. **Ein** `MsgReader`
+  für Welcome und Reader-Thread — ein zweiter `BufReader` könnte gepufferte
+  Bytes verschlucken.
+- Display (Main): `FrameReady` → neuestes Frame holen → Redraw. Sidebar-Klicks
+  werden lokal konsumiert (Todo togglen) und nie als Remote-Maus gesendet.
+
+## Protokoll v1
+
+### TCP-Control (JSON-Lines, eine Nachricht pro Zeile, max. 64 KiB)
+
+| Richtung | `type` | Felder |
+|---|---|---|
+| C→H | `hello` | `pin`, `udp_port`, `fps`, `bitrate_mbps` |
+| H→C | `welcome` | `session`, `session_id`, `width`, `height`, `fps` |
+| H→C | `reject` | `message` |
+| C→H | `input` | `event` (s. u.) |
+| C→H | `request_keyframe` | — |
+| H→C | `stats` | `fps`, `frames_sent`, `bytes_sent` |
+
+`read_msg_result` unterscheidet EOF (`Ok(None)`) von Parse-/Längenfehlern
+(`Err(InvalidData)`) — ein Abbruch ist kein Protokollfehler und umgekehrt.
+`WouldBlock`/`TimedOut` gelten nie als Disconnect (beide Reader-Loops).
+
+### Input-Events (`{"kind": ...}`)
+
+`mouse_move{x,y}` (0..1 normalisiert), `mouse_button{button,pressed,x,y}`,
+`mouse_wheel{dx,dy}` (winit: dy>0 = hoch; enigo scrollt positiv = runter →
+Vorzeichen wird invertiert), `key{key,pressed}` (physische Position,
+US-Layout), `mouse_leave`, `release_all`. Der Host trackt gedrückte
+Tasten/Buttons und released alles bei `release_all`, `mouse_leave`
+(nur Buttons) und TCP-Ende — keine hängenden Tasten.
+
+### UDP-Video (32-Byte-Header, little-endian)
+
+| Offset | Feld |
+|---|---|
+| 0..4 | Magic `PSR1` (0x50535231) |
+| 4..8 | `frame_id` u32 (Session-weit monoton) |
+| 8..16 | `timestamp_ms` u64 (Host-monoton, nur zur Anzeige/Statistik) |
+| 16..18 | `frag_idx` u16 |
+| 18..20 | `frag_count` u16 |
+| 20..22 / 22..24 | `width` / `height` u16 |
+| 24 | Flags (Bit 0 = Keyframe/IDR) |
+| 26..28 | `payload_len` u16 (≤ 1200) |
+| 28..32 | `session_id` u32 |
+
+Payload: Annex-B-Access-Unit (openh264 `to_vec()`, inkl. SPS/PPS im IDR).
+
+### Reassembler-Regeln (`protocol::Reassembler`, pure Logik, unit-getestet)
+
+- Validierung **vor** Allokation: Magic, Längen, `frag_count ≤ 3496`,
+  max. 8 Partial-Frames gleichzeitig, Session-ID muss passen.
+- >500 ms alte Partials werden verworfen.
+- **Keyframe-Gate**: Nach jedem Verlust (oder zu Beginn) werden Nicht-IDR-Pakete
+  verworfen, bis ein IDR vollständig ankommt — P-Frames ohne Referenz würden
+  sonst Müll zeigen. Der Host forciert IDRs periodisch (alle ~2 s) und auf
+  `request_keyframe` hin.
+- Frames, die älter als das neueste fertige sind, werden ignoriert.
+
+## Fehlerpolitik
+
+1. **Jeder gefundene Fehler wird ein Regressionstest** in
+   `tests/regression.rs` mit Kommentar („Error: …“), bevor er als gefixt gilt.
+   Die Datei ist die nachvollziehbare Fehlerhistorie (z. B. der
+   Nonblocking-Socket, der Encoder-Resize, das Keyframe-Gate).
+2. `parsrust selftest` muss immer `SELFTEST OK` liefern;
+   `scripts/test-loopback.ps1` muss ein nicht-schwarzes PNG prüfen.
+3. Caps gegen jeden untrusted Input (siehe README „Sicherheit“); keine
+   Allokation aus ungeprüften Längenangaben.
+
+## Bekannte Windows-Eigenheiten
+
+- Akzeptierte Sockets erben den Nonblocking-Modus des Listeners (s. o.).
+- DPI-Virtualisierung: Host setzt Per-Monitor-Awareness (`enigo`), sonst
+  liegen Capture-Auflösung und SendInput-Koordinaten bei 125/150 % auseinander.
+- DXGI-Duplication liefert **keinen Cursor** und schlägt auf dem
+  Secure Desktop (UAC/Lock) fehl — `capture_image`-Fehler werden geloggt und
+  als „kein Frame“ übersprungen statt die Session zu killen.
+- Input in Admin-Fenster braucht einen Admin-Host (UIPI).

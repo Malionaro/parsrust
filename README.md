@@ -1,0 +1,188 @@
+# ParsRust
+
+**Open-Source-Parsec-Alternative in Rust** — Remote-Desktop-Streaming mit
+niedriger Latenz: Der Host captured den Bildschirm, encodiert ihn als H.264
+und streamt ihn per UDP an den Client. Der Client zeigt den Stream in einem
+Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
+
+> ⚠️ **Sicherheit:** ParsRust v1 ist für **vertraute LANs** gedacht. Der
+> Verkehr (Bild, Eingaben, PIN) ist **unverschlüsselt**. Niemals den Port
+> ins Internet weiterleiten (kein Port-Forwarding). Für unvertraute Netze:
+> ParsRust innerhalb eines WireGuard/Tailscale-VPNs betreiben.
+> Details siehe [Sicherheit](#sicherheit).
+
+## Features (v0.1.0)
+
+- **Host**: Bildschirmaufnahme per [xcap](https://crates.io/crates/xcap)
+  (Windows: DXGI Desktop Duplication), H.264-Encoding per
+  [openh264](https://crates.io/crates/openh264), UDP-Streaming mit
+  Fragmentierung (≤1200 Byte/Paket, MTU-sicher), Burst-Pacing, große
+  Socket-Buffer, periodisches IDR + Keyframe-Request bei Verlust.
+- **Client**: UDP-Empfang, Reassemblierung (mit Keyframe-Gate: nach Verlust
+  wird bis zum nächsten IDR verworfen statt Müll zu decodieren), Decoding,
+  Anzeige in einem [winit](https://crates.io/crates/winit)/
+  [softbuffer](https://crates.io/crates/softbuffer)-Fenster (letterboxed,
+  Nearest-Neighbor), Stream-Stats in der Sidebar.
+- **Eingaben**: Absolute Maus (normalisiert 0..1, auflösungsunabhängig),
+  Maus-Buttons, Wheel, komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
+  Pfeile, Modifier …) — auf dem Host per [enigo](https://crates.io/crates/enigo)
+  (SendInput) injiziert. Release-All bei Fokusverlust/Trennnung (keine
+  hängenden Tasten).
+- **PIN-Pairing**: 6-stellige PIN am Host (auto-generiert oder `--pin`),
+  Operator-Prompt (`y/N`) am Host vor jeder Verbindung, max. 5 Fehlversuche
+  → neue PIN, PIN rotiert nach jeder Session. Session-ID pro Sitzung als
+  Stray-Packet-Filter in jedem UDP-Header.
+- **Interaktive Todo-Liste** (wie OpenCode rechts): im Client-Fenster eine
+  **rechte Sidebar** mit klickbaren Todo-Checkboxen + Stream-Stats und
+  zusätzlich `parsrust todo` als interaktives Terminal-UI
+  (j/k bewegen, Space togglen, a = neu, d = löschen, q = beenden).
+  Persistenz: `%APPDATA%\ParsRust\todos.json` (Override: `--file` /
+  Env `PARSRUST_TODO_FILE`).
+- **Headless-Modus** für Tests/CI: decodiert ohne Fenster, zählt Frames,
+  speichert auf Wunsch ein PNG (`--save-frame`).
+- **Selftest**: `parsrust selftest` prüft Codec-Roundtrip, Fragmentierung
+  und UDP-Loopback ohne Fenster/Capture und endet mit `SELFTEST OK`.
+
+## Nicht enthalten (Roadmap)
+
+Audio (Opus), Hardware-Encoding (NVENC/AMF/QSV), Gamepad (ViGEm),
+Cursor-Form-Sync (DXGI-Frames enthalten keinen Cursor), FEC/adaptive
+Bitrate, Multi-Monitor, mDNS-Discovery, Verschlüsselung. Der Stand ist in
+[`TODO.md`](TODO.md) und als GitHub-Issues nachvollziehbar.
+
+## Bauen
+
+Voraussetzungen: Rust (stable) + MSVC-Toolchain unter Windows
+(openh264 wird aus den mitgelieferten Cisco-Quellen gebaut).
+Kein NASM nötig (wird beim Build nicht vorausgesetzt).
+
+```sh
+cargo build --release   # Binary: target/release/parsrust(.exe)
+cargo test              # Unit-Tests + Regressionstests (tests/regression.rs)
+cargo run -- selftest   # schneller Funktionstest ohne Fenster
+```
+
+## Schnellstart
+
+**Host** (auf dem Ziel-PC):
+
+```sh
+parsrust host
+# zeigt IP, Port (47990) und eine 6-stellige PIN an, z.B.:
+#   Client  : parsrust client --host 192.168.1.42:47990 --pin 482910
+```
+
+**Client** (anderer PC im selben LAN):
+
+```sh
+parsrust client --host 192.168.1.42:47990 --pin 482910
+```
+
+- Der Host fragt vor der Verbindung `Annehmen? [y/N]` (Operator-Prompt).
+- `parsrust host --help` / `parsrust client --help` für alle Optionen
+  (fps, bitrate, max-width, …).
+- Erster Start auf Windows: Firewall-Prompt für privates Netzwerk erlauben
+  (normal, Loopback `127.0.0.1` braucht das nicht).
+- Für automatische Tests gibt es `--auto-accept` am Host (überspringt den
+  Prompt — **nur für Tests**, wird beim Start deutlich gewarnt) und
+  `--seconds N` (Host beendet sich nach N Sekunden).
+
+### Testmodus ohne echte Bildschirmaufnahme
+
+```sh
+parsrust host --test-pattern --auto-accept --seconds 15
+parsrust client --host 127.0.0.1:47990 --pin <PIN> --headless --seconds 6 --save-frame frame.png
+powershell -File scripts/test-loopback.ps1   # beides + PNG-Prüfung in einem Rutsch
+```
+
+### Todo interaktiv
+
+```sh
+parsrust todo    # Terminal-UI: j/k, Space, a, d, q
+```
+
+Im Client-Fenster rechts die Checkboxen anklicken (Sidebar-Klicks werden
+lokal verbraucht und **nicht** als ferngesteuerte Maus weitergeschickt).
+
+## Projektstruktur
+
+Nachvollziehbar aufgebaut — Einstieg ist `src/main.rs` (nur CLI), die Logik
+liegt in der Library (`src/lib.rs`):
+
+```
+ParsRust/
+├── Cargo.toml             # Binary + Library "parsrust"
+├── README.md / TODO.md / LICENSE (MIT)
+├── src/
+│   ├── main.rs            # CLI (clap): host | client | todo | selftest
+│   ├── lib.rs             # Modulkarte
+│   ├── protocol.rs        # Wire-Protokoll: TCP-JSON-Lines + UDP-Header, Reassembler
+│   ├── capture.rs         # xcap-Screen-Capture + Testmuster (immer gerade Maße)
+│   ├── codec.rs           # H.264 encode/decode (openh264), Rebuild bei Resize
+│   ├── host.rs            # Host: PIN, Operator-Prompt, Capture->Encode->UDP-Thread
+│   ├── input_host.rs      # Remote-Input per enigo anwenden (Release-All-sicher)
+│   ├── client.rs          # Client: Handshake, UDP-Decode-Thread, Headless-Modus
+│   ├── display.rs         # winit-Fenster + softbuffer, rechte Todo-Sidebar
+│   ├── minifont.rs        # 3x5-Bitmap-Font für die Sidebar (keine Font-Datei nötig)
+│   ├── todo.rs            # Todo-Store (JSON) + Terminal-UI, geteilt mit der Sidebar
+│   └── selftest.rs        # Codec + Fragmentierung + UDP-Loopback-Test
+├── tests/
+│   └── regression.rs      # Ein Test pro gefundenem Fehler (siehe Kopfkommentar)
+├── scripts/
+│   └── test-loopback.ps1  # E2E: Host-Testmuster -> Headless-Client -> PNG-Check
+├── docs/
+│   └── ARCHITECTURE.md    # Threading-Modell, Protokolltabellen, Fehlerpolitik
+└── .github/
+    ├── ISSUE_TEMPLATE/    # Bug-/Feature-Vorlagen
+    └── workflows/ci.yml   # cargo test + selftest auf Windows
+```
+
+## Protokoll v1 (Kurzform)
+
+- **TCP (Control, Port 47990)**: JSON-Lines. Client → `Hello{pin, udp_port, fps,
+  bitrate}`; Host → `Welcome{session, session_id, width, height, fps}` oder
+  `Reject`. Danach: `Input{event}`, `RequestKeyframe`, `Stats`.
+- **UDP (Video, gleiche Portnummer)**: 32-Byte-LE-Header
+  (`magic "PSR1"`, frame_id, timestamp_ms, frag_idx/count, width/height,
+  keyframe-flag, payload_len, session_id) + ≤1200 Byte Annex-B-H.264.
+  Der Client reassembliert pro Frame und verwirft Unvollständiges nach
+  500 ms; nach Verlust gilt ein Keyframe-Gate bis zum nächsten IDR.
+- Alles Weitere (Threading, Fehlerfälle) in
+  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Sicherheit
+
+- **Unverschlüsselt (v1).** Bildschirminhalt, Eingaben und PIN sind im Klartext
+  lesbar. Nur im vertrauten LAN/Loopback nutzen, **kein Port-Forwarding**.
+- Die 6-stellige PIN (~20 Bit) ist ein Pairing-Code, kein Passwort.
+  Schutz: 5 Fehlversuche → PIN wird rotiert; der Operator-Prompt am Host ist
+  die eigentliche Autorisierung. Nach jeder Session rotiert die PIN.
+- Session-ID im UDP-Header filtert Pakete fremder Sitzungen (Identifier,
+  kein MAC — ein Angreifer im Pfad kann weiterhin injizieren; echte
+  Sicherheit erfordert TLS/DTLS, siehe Issues).
+- Empfänger validieren alle Längen/Counts vor der Allokation
+  (max. 4 MiB/Frame, max. 8 Partial-Frames, max. 64 KiB Control-Zeile).
+- Logs enthalten **nie** den PIN-Wert oder das Session-Token.
+- Windows: Input-Injektion in **elevierte** Apps schlägt wegen UIPI fehl,
+  wenn der Host nicht als Admin läuft. Capture/Eingabe brauchen eine
+  interaktive Desktop-Sitzung (kein Session-0-Dienst).
+
+## Bekannte Grenzen (v1)
+
+- Cursor wird nicht im Videostream sichtbar (DXGI ohne Cursor) — der lokale
+  Zeiger des Client-Fensters ist das Feedback.
+- Maus-Bewegungen laufen über TCP (einfach, zuverlässig); UDP-Move-Pakete
+  sind als Issue geplant. Wheel-Vorzeichen/Key-Mapping sind US-Positionen.
+- Keine Audio-Übertragung, kein Gamepad, ein Monitor, eine Session zur Zeit,
+  keine Auflösungserkennung zur Laufzeit (bei Moduswechsel reconnecten).
+
+## Entwicklung
+
+Jeder gefundene Fehler bekommt einen **Regressionstest** in
+`tests/regression.rs` (mit Kommentar, welcher Fehler es war), bevor er als
+gefixt gilt — die Datei ist die Fehlerhistorie des Projekts. Beiträge:
+Issues über die Templates in `.github/ISSUE_TEMPLATE/` öffnen.
+
+## Lizenz
+
+MIT — siehe [`LICENSE`](LICENSE).

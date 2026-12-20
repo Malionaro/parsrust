@@ -1,0 +1,27 @@
+[package]
+name = "parsrust"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "ParsRust - open-source Parsec alternative in Rust: low-latency remote desktop streaming (host + client)"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+xcap = "0.10"
+openh264 = "0.9"
+winit = "0.30"
+softbuffer = "0.4"
+enigo = "0.6"
+image = "0.25"
+crossterm = "0.28"
+socket2 = "0.6"
+
+[dev-dependencies]
+winit = "0.30"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

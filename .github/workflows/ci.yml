@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build
+      - name: Tests (Unit + Regression)
+        run: cargo test
+      - name: Selftest (Codec + UDP-Loopback)
+        run: .\target\debug\parsrust.exe selftest
