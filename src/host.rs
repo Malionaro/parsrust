@@ -25,6 +25,8 @@ pub struct HostConfig {
     pub test_pattern: bool,
     pub max_width: u32,
     pub seconds: u64,
+    /// Stream audio (Opus) when the client also wants it.
+    pub audio: bool,
 }
 
 struct PinState {
@@ -234,13 +236,13 @@ fn handle_session(
 
     let mut reader = MsgReader::new(stream.try_clone()?);
     let hello = match reader.read_msg() {
-        Some(ControlMsg::Hello { pin, udp_port, .. }) => (pin, udp_port),
+        Some(ControlMsg::Hello { pin, udp_port, audio, .. }) => (pin, udp_port, audio),
         _ => {
             let _ = write_msg(&mut stream, &ControlMsg::Reject { message: "Erwartet: hello".into() });
             anyhow::bail!("ungueltiges Handshake von {peer}");
         }
     };
-    let (pin, udp_port) = hello;
+    let (pin, udp_port, client_audio) = hello;
 
     // PIN check (global attempt limit: 5 wrong = new PIN).
     let pin_ok = {
@@ -405,15 +407,85 @@ fn handle_session(
         Ok(Err(e)) => anyhow::bail!("Capture-Quelle nicht verfuegbar: {e}"),
         Err(_) => anyhow::bail!("Send-Thread beendet vor Sitzungsstart"),
     };
+    let negotiated_audio = cfg.audio && client_audio;
     write_msg(&mut writer.lock().unwrap(), &ControlMsg::Welcome {
         session,
         session_id,
         width,
         height,
         fps: cfg.fps,
+        audio: negotiated_audio,
     })?;
     let _ = start_tx.send(());
-    println!("Session aktiv mit {peer}: {width}x{height} @ {} fps", cfg.fps);
+    println!("Session aktiv mit {peer}: {width}x{height} @ {} fps, Audio: {}", cfg.fps,
+        if negotiated_audio { "an (Opus 48kHz)" } else { "aus" });
+
+    // Audio thread: capture source -> Opus -> UDP packets on the same socket
+    // address the client already uses for video (demuxed by "PSA1" magic).
+    let audio_sent = Arc::new(AtomicU64::new(0));
+    let audio_handle = if negotiated_audio {
+        let stop_a = stop.clone();
+        let sent_a = audio_sent.clone();
+        let testp = cfg.test_pattern;
+        Some(std::thread::spawn(move || {
+            use crate::audio::AudioSource as _;
+            let mut source = match crate::audio::AnyAudioSource::for_host(testp, stop_a.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Audio deaktiviert (Quelle nicht verfuegbar): {e:#}");
+                    return;
+                }
+            };
+            let mut encoder = match crate::audio::OpusAudioEncoder::new() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Audio deaktiviert (Opus-Encoder): {e:#}");
+                    return;
+                }
+            };
+            let udp_a = match bind_udp() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Audio deaktiviert (UDP): {e:#}");
+                    return;
+                }
+            };
+            let start = Instant::now();
+            let mut seq: u32 = 0;
+            while !stop_a.load(Ordering::SeqCst) {
+                let samples = match source.next_frame() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("Audio-Capture-Fehler (Audio aus): {e:#}");
+                        break;
+                    }
+                };
+                if samples.len() != crate::audio::FRAME_F32_LEN {
+                    continue;
+                }
+                let payload = match encoder.encode(&samples) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if payload.is_empty() || payload.len() > 1200 {
+                    continue;
+                }
+                let pkt = crate::protocol::AudioPacket::new(
+                    seq,
+                    start.elapsed().as_millis() as u64,
+                    session_id,
+                    payload,
+                );
+                seq = seq.wrapping_add(1);
+                if udp_a.send_to(&pkt.encode(), udp_target).is_ok() {
+                    sent_a.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     // Input thread (this thread): TCP reader -> enigo.
     let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
@@ -451,7 +523,11 @@ fn handle_session(
     }
     stop.store(true, Ordering::SeqCst);
     let _ = send_handle.join();
-    println!("Session mit {peer} beendet ({} Frames gesendet).", frames_sent.load(Ordering::Relaxed));
+    if let Some(h) = audio_handle {
+        let _ = h.join();
+    }
+    println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete).",
+        frames_sent.load(Ordering::Relaxed), audio_sent.load(Ordering::Relaxed));
 
     // One-time PIN: rotate after every successful session.
     let new_pin = generate_pin(pin_state);

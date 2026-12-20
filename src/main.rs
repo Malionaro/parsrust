@@ -42,6 +42,9 @@ enum Command {
         /// Nach N Sekunden beenden (0 = endlos, fuer automatische Tests)
         #[arg(long, default_value_t = 0)]
         seconds: u64,
+        /// Audio-Streaming deaktivieren (Standard: an; Testmuster-Host sendet Testton)
+        #[arg(long = "no-audio")]
+        no_audio: bool,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -69,6 +72,9 @@ enum Command {
         /// Todo-Datei (Sidebar). Default: %APPDATA%\ParsRust\todos.json bzw. PARSRUST_TODO_FILE
         #[arg(long)]
         todo_file: Option<String>,
+        /// Audio deaktivieren (Standard: an; GUI spielt ab, Headless misst nur)
+        #[arg(long = "no-audio")]
+        no_audio: bool,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -83,7 +89,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -93,9 +99,10 @@ fn main() {
                 test_pattern,
                 max_width,
                 seconds,
+                audio: !no_audio,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -105,6 +112,7 @@ fn main() {
                 save_frame: save_frame.map(std::path::PathBuf::from),
                 seconds,
                 todo_file,
+                audio: !no_audio,
             })
         }
         Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),

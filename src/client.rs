@@ -5,7 +5,7 @@ use crate::codec::VideoDecoder;
 use crate::display::{self, ClientStats, UserEvent};
 use crate::host::bind_udp;
 use crate::protocol::{
-    write_msg, ControlMsg, MsgReader, VideoPacket, DEFAULT_PORT,
+    write_msg, AudioPacket, ControlMsg, MsgReader, VideoPacket, AUDIO_MAGIC, DEFAULT_PORT,
 };
 use crate::protocol::Reassembler;
 use anyhow::{bail, Context, Result};
@@ -26,6 +26,8 @@ pub struct ClientConfig {
     pub save_frame: Option<PathBuf>,
     pub seconds: u64,
     pub todo_file: Option<String>,
+    /// Receive (and in GUI mode play) audio when the host offers it.
+    pub audio: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -82,10 +84,11 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         udp_port,
         fps: cfg.fps,
         bitrate_mbps: cfg.bitrate_mbps,
+        audio: cfg.audio,
     })?;
 
-    let (session_id, remote_w, remote_h) = match reader.read_msg() {
-        Some(ControlMsg::Welcome { session_id, width, height, .. }) => (session_id, width, height),
+    let (session_id, remote_w, remote_h, host_audio) = match reader.read_msg() {
+        Some(ControlMsg::Welcome { session_id, width, height, audio, .. }) => (session_id, width, height, audio),
         Some(ControlMsg::Reject { message }) => bail!("Host lehnt ab: {message}"),
         Some(_) => bail!("Unerwartete Antwort vom Host"),
         None => bail!("Keine Antwort vom Host (Timeout oder Verbindung getrennt)"),
@@ -134,15 +137,35 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         });
     }
 
-    // UDP video thread: receive -> reassemble -> decode -> latest slot (+ UI wakeup).
+    // Playback (GUI only): WASAPI render thread draining the audio queue.
+    // Kept alive until display::run returns; muted automatically on failure.
+    let (playback_queue, _audio_handle): (
+        Option<crate::audio::AudioQueue>,
+        Option<std::thread::JoinHandle<()>>,
+    ) = if !cfg.headless && cfg.audio && host_audio {
+        let q = crate::audio::new_queue();
+        let h = crate::audio::spawn_playback(q.clone(), stop.clone());
+        (Some(q), Some(h))
+    } else {
+        (None, None)
+    };
+
+    // UDP video+audio thread: receive -> demux -> reassemble/decode video,
+    // decode audio (measure RMS + A/V offset, queue for playback in GUI mode).
     {
         let stats2 = stats.clone();
         let latest2 = latest.clone();
         let stop2 = stop.clone();
         let writer2 = writer.clone();
         let proxy2 = proxy.clone();
+        let queue2 = playback_queue.clone();
         std::thread::spawn(move || {
             let mut reassembler = Reassembler::with_session(session_id);
+            let mut audio_dec: Option<crate::audio::OpusAudioDecoder> = None;
+            let mut last_video_ts: Option<u64> = None;
+            let mut last_video_arrival: Option<Instant> = None;
+            let mut av_sum: f64 = 0.0;
+            let mut av_n: u64 = 0;
             let mut decoder = match VideoDecoder::new() {
                 Ok(d) => d,
                 Err(e) => {
@@ -160,19 +183,77 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                 }
                 match udp.recv_from(&mut buf) {
                     Ok((n, _peer)) => {
-                        let Some(pkt) = VideoPacket::decode(&buf[..n]) else { continue };
-                        if let Some(done) = reassembler.push(pkt) {
-                            stats2.dropped.store(reassembler.dropped_frames, Ordering::Relaxed);
-                            if let Some(frame) = decoder.decode(&done.data) {
-                                *latest2.lock().unwrap() = Some(frame);
-                                stats2.frames_decoded.fetch_add(1, Ordering::Relaxed);
-                                last_frame_at = Instant::now();
-                                if let Some(p) = &proxy2 {
-                                    let _ = p.send_event(UserEvent::FrameReady);
+                        let magic = if n >= 4 {
+                            u32::from_le_bytes(buf[0..4].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        if magic == AUDIO_MAGIC {
+                            if let Some(pkt) = AudioPacket::decode(&buf[..n]) {
+                                if pkt.session_id == session_id {
+                                    if audio_dec.is_none() {
+                                        audio_dec = crate::audio::OpusAudioDecoder::new().ok();
+                                    }
+                                    if let Some(dec) = audio_dec.as_mut() {
+                                        if let Some(samples) = dec.decode(&pkt.payload) {
+                                            stats2.audio_packets.fetch_add(1, Ordering::Relaxed);
+                                            stats2.audio_samples
+                                                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+                                            let energy: f64 = samples
+                                                .iter()
+                                                .map(|s| (*s as f64) * (*s as f64))
+                                                .sum();
+                                            let prev = f64::from_bits(
+                                                stats2.audio_energy_bits.load(Ordering::Relaxed),
+                                            );
+                                            stats2.audio_energy_bits
+                                                .store((prev + energy).to_bits(), Ordering::Relaxed);
+                                            // Sync metric only against a *fresh*
+                                            // video frame (stale frames would
+                                            // inflate the offset artificially).
+                                            if let (Some(vt), Some(arr)) =
+                                                (last_video_ts, last_video_arrival)
+                                            {
+                                                if arr.elapsed() < Duration::from_millis(500) {
+                                                    av_sum += (pkt.timestamp_ms as i64
+                                                        - vt as i64)
+                                                        .abs() as f64;
+                                                    av_n += 1;
+                                                    stats2.av_offset_bits.store(
+                                                        (av_sum / av_n as f64).to_bits(),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                }
+                                            }
+                                            if let Some(q) = &queue2 {
+                                                let mut q = q.lock().unwrap();
+                                                q.extend(samples);
+                                                let cap = crate::audio::FRAME_F32_LEN * 100;
+                                                if q.len() > cap {
+                                                    let excess = q.len() - cap;
+                                                    q.drain(..excess);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            // decode() == None on a complete frame: damaged chain,
-                            // the keyframe throttle below recovers it.
+                        } else if let Some(pkt) = VideoPacket::decode(&buf[..n]) {
+                            if let Some(done) = reassembler.push(pkt) {
+                                stats2.dropped.store(reassembler.dropped_frames, Ordering::Relaxed);
+                                if let Some(frame) = decoder.decode(&done.data) {
+                                    *latest2.lock().unwrap() = Some(frame);
+                                    stats2.frames_decoded.fetch_add(1, Ordering::Relaxed);
+                                    last_video_ts = Some(done.timestamp_ms);
+                                    last_video_arrival = Some(Instant::now());
+                                    last_frame_at = Instant::now();
+                                    if let Some(p) = &proxy2 {
+                                        let _ = p.send_event(UserEvent::FrameReady);
+                                    }
+                                }
+                                // decode() == None on a complete frame: damaged chain,
+                                // the keyframe throttle below recovers it.
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
@@ -251,6 +332,12 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         println!("CLIENT_OK frames={frames} dropped={} keyframe_requests={}",
             stats.dropped.load(Ordering::Relaxed),
             stats.keyframe_requests.load(Ordering::Relaxed));
+        let a_samples = stats.audio_samples.load(Ordering::Relaxed);
+        let a_energy = f64::from_bits(stats.audio_energy_bits.load(Ordering::Relaxed));
+        let a_rms = if a_samples > 0 { (a_energy / a_samples as f64).sqrt() } else { 0.0 };
+        let av = f64::from_bits(stats.av_offset_bits.load(Ordering::Relaxed));
+        println!("AUDIO_OK frames={} samples={} rms={:.4} av_offset_ms={:.1}",
+            stats.audio_packets.load(Ordering::Relaxed), a_samples, a_rms, av);
         if frames == 0 {
             bail!("keine Frames decodiert (Host erreicht? PIN korrekt? UDP offen?)");
         }

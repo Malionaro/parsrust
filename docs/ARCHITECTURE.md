@@ -73,6 +73,28 @@ Tasten/Buttons und released alles bei `release_all`, `mouse_leave`
 
 Payload: Annex-B-Access-Unit (openh264 `to_vec()`, inkl. SPS/PPS im IDR).
 
+### Audio (UDP, Magic `PSA1`, gleicher Socket wie Video)
+
+32-Byte-LE-Header (Magic, seq, timestamp_ms, sample_rate, samples_per_channel,
+channels, payload_len, session_id) + ein Opus-Paket (≤1200 Byte, 48 kHz Stereo,
+960 Samples = 20 ms). Audio wird **nie fragmentiert** — Verlust = Frame wird
+übersprungen (Opus-Concealment), nie gewartet.
+
+- Host-Audio-Thread (`src/audio.rs`): Quelle ist WASAPI-Loopback auf dem
+  Default-Render-Gerät (Client als `Direction::Capture` initialisiert =
+  `AUDCLNT_STREAMFLAGS_LOOPBACK`; `Render` wäre ein normaler Render-Stream und
+  `GetService(IAudioCaptureClient)` scheiterte mit `0x88890003` — Regressionstest).
+  `wait_for_event` erwartet **Millisekunden**. Liefert das Endpoint nichts
+  (nichts spielt), sendet der Host nach 100 ms Stille-Frames als Keepalive.
+  Mit `--test-pattern` kommt stattdessen ein 440-Hz-Testton (RMS 0,354) für
+  deterministische E2E-Tests.
+- Client: Demux per Magic im UDP-Thread. Headless: dekodieren + RMS messen +
+  A/V-Offset = |audio_ts − letzte_video_ts| nur gegen frische Video-Frames
+  (<500 ms alt). GUI: WASAPI-Render-Thread spielt aus einer Queue (Cap ~2 s,
+  Ältestes wird verworfen). Auf demselben PC (Loopback-Demo) daher
+  `--no-audio` am Client, sonst Feedbackschleife.
+- Negotiation: `Hello.audio` / `Welcome.audio` (beide Seiten müssen zustimmen).
+
 ### Reassembler-Regeln (`protocol::Reassembler`, pure Logik, unit-getestet)
 
 - Validierung **vor** Allokation: Magic, Längen, `frag_count ≤ 3496`,

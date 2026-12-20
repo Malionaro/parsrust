@@ -12,6 +12,7 @@
 //! - `todo`       interactive todo list store + terminal UI (shared with the sidebar)
 //! - `selftest`   codec + fragmentation + UDP-loopback self test
 
+pub mod audio;
 pub mod capture;
 pub mod client;
 pub mod codec;

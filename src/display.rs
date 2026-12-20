@@ -25,6 +25,12 @@ pub struct ClientStats {
     pub host_frames_sent: AtomicU64,
     /// host fps as f32 bits
     pub host_fps: AtomicU64,
+    pub audio_packets: AtomicU64,
+    pub audio_samples: AtomicU64,
+    /// cumulative sum of squares (f64 bits) for RMS measurement
+    pub audio_energy_bits: AtomicU64,
+    /// mean |audio_ts - last_video_ts| in ms (f64 bits, host session clocks)
+    pub av_offset_bits: AtomicU64,
 }
 
 // ---------- pure layout logic (unit-tested) ----------
@@ -289,6 +295,7 @@ impl App {
                 format!("FRAMES {}", self.stats.frames_decoded.load(Ordering::Relaxed)),
                 format!("SENT {}", self.stats.host_frames_sent.load(Ordering::Relaxed)),
                 format!("DROP {}", self.stats.dropped.load(Ordering::Relaxed)),
+                format!("AUD {}", self.stats.audio_packets.load(Ordering::Relaxed)),
             ];
             for line in &lines {
                 if sy + 5 * fs > bh {

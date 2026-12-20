@@ -23,6 +23,13 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
   Anzeige in einem [winit](https://crates.io/crates/winit)/
   [softbuffer](https://crates.io/crates/softbuffer)-Fenster (letterboxed,
   Nearest-Neighbor), Stream-Stats in der Sidebar.
+- **Audio**: Systemaudio per WASAPI-Loopback (Host) → Opus (48 kHz Stereo,
+  20-ms-Frames) → UDP auf demselben Socket (Magic `PSA1`, kein Warten bei
+  Verlust) → Client dekodiert und spielt per WASAPI ab. Headless misst
+  RMS-Pegel + A/V-Offset (`AUDIO_OK ...`). Spielt nichts auf dem Host, sendet
+  der Host Stille-Keepalive-Frames. Per `--no-audio` beidseitig abschaltbar.
+  Der Testmuster-Host sendet stattdessen einen deterministischen 440-Hz-Ton
+  (RMS 0,354) für reproduzierbare Tests.
 - **Eingaben**: Absolute Maus (normalisiert 0..1, auflösungsunabhängig),
   Maus-Buttons, Wheel, komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
   Pfeile, Modifier …) — auf dem Host per [enigo](https://crates.io/crates/enigo)
@@ -45,7 +52,7 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
 
 ## Nicht enthalten (Roadmap)
 
-Audio (Opus), Hardware-Encoding (NVENC/AMF/QSV), Gamepad (ViGEm),
+Hardware-Encoding (NVENC/AMF/QSV), Gamepad (ViGEm),
 Cursor-Form-Sync (DXGI-Frames enthalten keinen Cursor), FEC/adaptive
 Bitrate, Multi-Monitor, mDNS-Discovery, Verschlüsselung. Der Stand ist in
 [`TODO.md`](TODO.md) und als GitHub-Issues nachvollziehbar.

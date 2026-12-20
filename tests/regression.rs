@@ -265,6 +265,7 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             test_pattern: true,
             max_width: 0,
             seconds: 3,
+            audio: false,
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -283,7 +284,7 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
     }
     let mut tcp = tcp.expect("host must accept");
     tcp.set_nodelay(true).ok();
-    let hello = ControlMsg::Hello { pin: "123456".into(), udp_port, fps: 15, bitrate_mbps: 5 };
+    let hello = ControlMsg::Hello { pin: "123456".into(), udp_port, fps: 15, bitrate_mbps: 5, audio: false };
     write_msg(&mut tcp, &hello).unwrap();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
     let mut reader = MsgReader::new(tcp.try_clone().unwrap());

@@ -12,11 +12,11 @@
 - [x] H.264-Streaming: Capture (xcap/DXGI) -> openh264 -> UDP-Fragmente -> Decode -> Fenster
 - [x] Eingaben zurück: Maus (absolut), Buttons, Wheel, Tastatur (enigo/SendInput)
 - [x] Keyframe-Recovery bei Paketverlust (Gate + RequestKeyframe, periodisches IDR)
+- [x] Audio-Streaming (Opus): WASAPI-Loopback -> Opus/UDP -> Client-Wiedergabe (WASAPI), RMS-/A/V-Sync-Messung im Headless-Test
 - [x] Selbsttest + Regressionstests für jeden gefundenen Fehler (`tests/regression.rs`)
 
 ## Offen (Details als GitHub-Issues)
 
-- [ ] Audio-Streaming (Opus) aufnehmen
 - [ ] Hardware-Encoding NVENC/AMF/QSV
 - [ ] Capture via scrap/DXGI-Duplication statt xcap-Polling (Idle-CPU)
 - [ ] Adaptive Bitrate + FEC

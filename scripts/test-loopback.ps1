@@ -42,7 +42,8 @@ $hostProc = Start-Process -FilePath $Exe `
 Start-Sleep -Seconds 2
 
 Write-Host "Running headless client for 6s..."
-& $Exe client --host "127.0.0.1:$Port" --pin $Pin --headless --fps 15 --seconds 6 --save-frame $png
+& $Exe client --host "127.0.0.1:$Port" --pin $Pin --headless --fps 15 --seconds 6 --save-frame $png *>&1 |
+    Tee-Object -FilePath (Join-Path $logDir "client.log")
 $clientExit = $LASTEXITCODE
 
 try { Wait-Process -Id $hostProc.Id -Timeout 20 -ErrorAction Stop } catch { Stop-Process -Id $hostProc.Id -Force -ErrorAction SilentlyContinue }
@@ -67,5 +68,16 @@ Write-Host ("PNG {0}x{1}, distinct sampled colors: {2}" -f $bmp.Width, $bmp.Heig
 $bmp.Dispose()
 
 if ($colors.Count -lt 20) { Write-Host "FAIL: frame looks black/degenerate" -ForegroundColor Red; exit 1 }
+
+# Audio: test-pattern host sends a 440 Hz tone (RMS ~0.354). The headless
+# client must report decoded audio packets with measurable energy.
+$audioLine = Select-String -Path (Join-Path $logDir "client.log") -Pattern "AUDIO_OK frames=(\d+) samples=\d+ rms=([\d.]+) av_offset_ms=([\d.]+)" | Select-Object -Last 1
+if (-not $audioLine) { Write-Host "FAIL: no AUDIO_OK line from client" -ForegroundColor Red; exit 1 }
+$audioFrames = [int]$audioLine.Matches.Groups[1].Value
+$audioRms = [double]$audioLine.Matches.Groups[2].Value
+$avOffset = $audioLine.Matches.Groups[3].Value
+Write-Host "AUDIO frames=$audioFrames rms=$audioRms av_offset_ms=$avOffset"
+if ($audioFrames -lt 50 -or $audioRms -lt 0.1) { Write-Host "FAIL: audio too little/silent (frames=$audioFrames rms=$audioRms)" -ForegroundColor Red; exit 1 }
+
 Write-Host "LOOPBACK OK" -ForegroundColor Green
 exit 0

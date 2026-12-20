@@ -23,18 +23,22 @@ pub const MAX_TCP_LINE: usize = 65_536;
 pub enum ControlMsg {
     Hello {
         pin: String,
-        /// Client UDP socket port the host should send video to.
+        /// Client UDP socket port the host should send video+audio to.
         udp_port: u16,
         fps: u32,
         bitrate_mbps: u32,
+        /// Client wants audio (Opus, 48 kHz stereo, 20 ms frames).
+        audio: bool,
     },
     Welcome {
         session: String,
-        /// Random per-session id copied into every UDP video header (stray-packet filter).
+        /// Random per-session id copied into every UDP header (stray-packet filter).
         session_id: u32,
         width: u32,
         height: u32,
         fps: u32,
+        /// Host will stream audio on the same UDP socket (magic "PSA1").
+        audio: bool,
     },
     Reject {
         message: String,
@@ -243,6 +247,93 @@ pub fn fragment(
         .collect()
 }
 
+// ---------- Audio packets (UDP, binary, same socket as video) ----------
+// LE layout, 32 bytes. Demuxed by magic ("PSA1" vs video "PSR1"):
+//  0..4  magic "PSA1"
+//  4..8  seq u32 (per audio packet, wraps)
+//  8..16 timestamp_ms u64 (host session clock, same base as video)
+// 16..20 sample_rate u32 (48000 in v1)
+// 20..22 samples_per_channel u16 (960 = 20 ms at 48 kHz)
+//    22  channels u8 (1 or 2)
+//    23  reserved
+// 24..26 payload_len u16 (<= 1200, one Opus packet - never fragmented;
+//        a lost audio packet is simply concealed/skipped, never waited on)
+// 26..28 reserved u16
+// 28..32 session_id u32
+
+pub const AUDIO_MAGIC: u32 = 0x5053_4131; // "PSA1"
+pub const AUDIO_HEADER_LEN: usize = 32;
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u8 = 2;
+pub const AUDIO_SAMPLES_PER_CHANNEL: u16 = 960; // 20 ms at 48 kHz
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPacket {
+    pub seq: u32,
+    pub timestamp_ms: u64,
+    pub sample_rate: u32,
+    pub samples_per_channel: u16,
+    pub channels: u8,
+    pub session_id: u32,
+    pub payload: Vec<u8>,
+}
+
+impl AudioPacket {
+    pub fn new(seq: u32, timestamp_ms: u64, session_id: u32, payload: Vec<u8>) -> Self {
+        Self {
+            seq,
+            timestamp_ms,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            samples_per_channel: AUDIO_SAMPLES_PER_CHANNEL,
+            channels: AUDIO_CHANNELS,
+            session_id,
+            payload,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AUDIO_HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&AUDIO_MAGIC.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.timestamp_ms.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&self.samples_per_channel.to_le_bytes());
+        out.push(self.channels);
+        out.push(0);
+        out.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&[0u8; 2]);
+        out.extend_from_slice(&self.session_id.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<AudioPacket> {
+        if bytes.len() < AUDIO_HEADER_LEN {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != AUDIO_MAGIC {
+            return None;
+        }
+        let payload_len = u16::from_le_bytes(bytes[24..26].try_into().ok()?) as usize;
+        let channels = bytes[22];
+        if payload_len > MAX_PAYLOAD
+            || AUDIO_HEADER_LEN + payload_len > bytes.len()
+            || !(channels == 1 || channels == 2)
+        {
+            return None;
+        }
+        Some(AudioPacket {
+            seq: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            timestamp_ms: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            sample_rate: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+            samples_per_channel: u16::from_le_bytes(bytes[20..22].try_into().ok()?),
+            channels,
+            session_id: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
+            payload: bytes[AUDIO_HEADER_LEN..AUDIO_HEADER_LEN + payload_len].to_vec(),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // fields are read by tests / future stats
 pub struct CompletedFrame {
@@ -406,6 +497,24 @@ mod tests {
         bad[0] = 0;
         assert_eq!(VideoPacket::decode(&bad), None);
         assert_eq!(VideoPacket::decode(&bytes[..10]), None);
+    }
+
+    #[test]
+    fn audio_packet_roundtrip_and_magic_demux() {
+        let p = AudioPacket::new(9, 1234, 77, vec![1, 2, 3, 4, 5]);
+        let bytes = p.encode();
+        assert_eq!(AudioPacket::decode(&bytes), Some(p.clone()));
+        // Demux: video decoder must reject audio magic and vice versa.
+        assert_eq!(VideoPacket::decode(&bytes), None);
+        let v = pkt(1, 0, 1, b"v");
+        assert_eq!(AudioPacket::decode(&v.encode()), None);
+        // Lying length / bad channels rejected.
+        let mut bad = bytes.clone();
+        bad[22] = 7;
+        assert_eq!(AudioPacket::decode(&bad), None);
+        let mut bad2 = bytes;
+        bad2[24] = 0xFF;
+        assert_eq!(AudioPacket::decode(&bad2), None);
     }
 
     #[test]
