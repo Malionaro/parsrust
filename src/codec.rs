@@ -68,6 +68,26 @@ impl VideoEncoder {
     pub fn force_keyframe(&mut self) {
         self.enc.force_intra_frame();
     }
+
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Change target bitrate at runtime (adaptive bitrate loop): rebuilds the
+    /// encoder; the next encoded frame is an IDR with the new parameters.
+    pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+        let bps = bps.max(100_000);
+        if bps == self.bitrate_bps {
+            return Ok(());
+        }
+        self.enc = build_encoder(bps, self.fps)?;
+        self.bitrate_bps = bps;
+        // Force re-init of the YUV buffer on next encode without a second
+        // encoder rebuild (dims==(0,0) branch in encode()).
+        self.dims = (0, 0);
+        self.yuv = None;
+        Ok(())
+    }
 }
 
 pub struct VideoDecoder {
@@ -143,6 +163,23 @@ mod tests {
         let frame2 = src.next_frame(false).unwrap().unwrap();
         let (bytes2, _) = enc.encode(&frame2).unwrap();
         assert!(dec.decode(&bytes2).is_some());
+    }
+
+    #[test]
+    fn set_bitrate_rebuilds_and_still_decodes() {
+        let mut src = TestPatternSource::new(128, 96);
+        let f1 = src.next_frame(false).unwrap().unwrap();
+        let mut enc = VideoEncoder::new(4_000_000, 30).unwrap();
+        let (b1, _) = enc.encode(&f1).unwrap();
+        enc.set_bitrate(500_000).unwrap();
+        assert_eq!(enc.bitrate_bps(), 500_000);
+        let f2 = src.next_frame(false).unwrap().unwrap();
+        let (b2, k2) = enc.encode(&f2).unwrap();
+        assert!(k2, "first frame after bitrate rebuild must be IDR");
+        let mut dec = VideoDecoder::new().unwrap();
+        assert!(dec.decode(&b1).is_some());
+        let out = dec.decode(&b2).expect("decode after bitrate change");
+        assert_eq!((out.width, out.height), (128, 96));
     }
 
     #[test]

@@ -15,6 +15,12 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FRAGS_PER_FRAME: usize = MAX_FRAME_BYTES.div_ceil(MAX_PAYLOAD);
 pub const MAX_PARTIAL_FRAMES: usize = 8;
 pub const MAX_TCP_LINE: usize = 65_536;
+/// Header flag bits (video packet byte 24).
+pub const FLAG_KEYFRAME: u8 = 0x01;
+pub const FLAG_FEC_PARITY: u8 = 0x02;
+/// XOR parity groups: one parity packet per group of up to this many data
+/// fragments (~10% overhead, recovers exactly one loss per group).
+pub const FEC_GROUP_SIZE: usize = 10;
 
 // ---------- Control channel (TCP, newline-delimited JSON) ----------
 
@@ -47,6 +53,13 @@ pub enum ControlMsg {
         event: InputEvent,
     },
     RequestKeyframe,
+    /// Client -> host quality feedback (~1/s), drives host bitrate adaptation.
+    Feedback {
+        frames_completed: u64,
+        frames_dropped: u64,
+        keyframe_requests: u64,
+        decode_errors: u64,
+    },
     Stats {
         fps: f32,
         frames_sent: u64,
@@ -149,7 +162,7 @@ impl<R: Read> MsgReader<R> {
 // 18..20 frag_count u16
 // 20..22 width u16
 // 22..24 height u16
-//    24  flags u8 (bit0 = keyframe)
+//    24  flags u8 (bit0 = keyframe, bit1 = FEC parity)
 //    25  reserved
 // 26..28 payload_len u16
 // 28..32 session_id u32
@@ -163,6 +176,9 @@ pub struct VideoPacket {
     pub width: u16,
     pub height: u16,
     pub keyframe: bool,
+    /// XOR parity packet for a group (see `fragment`): `frag_idx` = group
+    /// start, `frag_count` = group size, payload = [orig_last_len u16][xor].
+    pub fec_parity: bool,
     pub session_id: u32,
     pub payload: Vec<u8>,
 }
@@ -177,7 +193,9 @@ impl VideoPacket {
         out.extend_from_slice(&self.frag_count.to_le_bytes());
         out.extend_from_slice(&self.width.to_le_bytes());
         out.extend_from_slice(&self.height.to_le_bytes());
-        out.push(self.keyframe as u8);
+        out.push(
+            (self.keyframe as u8) | ((self.fec_parity as u8) << 1),
+        );
         out.push(0);
         out.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.session_id.to_le_bytes());
@@ -193,7 +211,11 @@ impl VideoPacket {
             return None;
         }
         let payload_len = u16::from_le_bytes(bytes[26..28].try_into().ok()?) as usize;
-        if payload_len > MAX_PAYLOAD || HEADER_LEN + payload_len > bytes.len() {
+        // Parity payloads carry a 2-byte original-length prefix + up to
+        // MAX_PAYLOAD XOR bytes; the datagram (1234 B) still fits the MTU.
+        let fec = bytes[24] & FLAG_FEC_PARITY != 0;
+        let max_payload = if fec { MAX_PAYLOAD + 2 } else { MAX_PAYLOAD };
+        if payload_len > max_payload || HEADER_LEN + payload_len > bytes.len() {
             return None;
         }
         Some(VideoPacket {
@@ -203,7 +225,8 @@ impl VideoPacket {
             frag_count: u16::from_le_bytes(bytes[18..20].try_into().ok()?),
             width: u16::from_le_bytes(bytes[20..22].try_into().ok()?),
             height: u16::from_le_bytes(bytes[22..24].try_into().ok()?),
-            keyframe: bytes[24] & 1 == 1,
+            keyframe: bytes[24] & FLAG_KEYFRAME != 0,
+            fec_parity: fec,
             session_id: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
             payload: bytes[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
         })
@@ -227,24 +250,56 @@ pub fn fragment(
     }
     let chunks: Vec<&[u8]> = data.chunks(MAX_PAYLOAD).collect();
     let count = chunks.len().max(1) as u16;
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| {
-            VideoPacket {
-                frame_id,
-                timestamp_ms,
-                frag_idx: i as u16,
-                frag_count: count,
-                width: width as u16,
-                height: height as u16,
-                keyframe,
-                session_id,
-                payload: c.to_vec(),
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (gi, group) in chunks.chunks(FEC_GROUP_SIZE).enumerate() {
+        for (i, c) in group.iter().enumerate() {
+            out.push(
+                VideoPacket {
+                    frame_id,
+                    timestamp_ms,
+                    frag_idx: (gi * FEC_GROUP_SIZE + i) as u16,
+                    frag_count: count,
+                    width: width as u16,
+                    height: height as u16,
+                    keyframe,
+                    fec_parity: false,
+                    session_id,
+                    payload: c.to_vec(),
+                }
+                .encode(),
+            );
+        }
+        // XOR parity for this group (skipped for singletons: header + copy
+        // would double the packet count with no grouping benefit).
+        if group.len() >= 2 {
+            let maxlen = group.iter().map(|c| c.len()).max().unwrap_or(0);
+            let mut xor = vec![0u8; maxlen];
+            for c in group {
+                for (i, &b) in c.iter().enumerate() {
+                    xor[i] ^= b;
+                }
             }
-            .encode()
-        })
-        .collect()
+            let mut payload = Vec::with_capacity(2 + xor.len());
+            payload.extend_from_slice(&(group.last().unwrap().len() as u16).to_le_bytes());
+            payload.extend_from_slice(&xor);
+            out.push(
+                VideoPacket {
+                    frame_id,
+                    timestamp_ms,
+                    frag_idx: (gi * FEC_GROUP_SIZE) as u16,
+                    frag_count: group.len() as u16,
+                    width: width as u16,
+                    height: height as u16,
+                    keyframe,
+                    fec_parity: true,
+                    session_id,
+                    payload,
+                }
+                .encode(),
+            );
+        }
+    }
+    out
 }
 
 // ---------- Audio packets (UDP, binary, same socket as video) ----------
@@ -354,6 +409,8 @@ struct Partial {
     parts: Vec<Option<Vec<u8>>>,
     received: usize,
     first_seen: Instant,
+    /// FEC parity by group start: (group_count, orig_last_len, xor_bytes).
+    parity: HashMap<u16, (u16, u16, Vec<u8>)>,
 }
 
 /// Reassembles fragmented frames. Late/incomplete frames are dropped, never waited on:
@@ -412,10 +469,15 @@ impl Reassembler {
             self.dropped_frames += 1;
         }
 
-        if pkt.frag_count == 0
-            || pkt.frag_idx >= pkt.frag_count
-            || pkt.frag_count as usize > MAX_FRAGS_PER_FRAME
-        {
+        let invalid = if pkt.fec_parity {
+            pkt.frag_count == 0
+                || pkt.frag_count as usize > FEC_GROUP_SIZE
+                || pkt.frag_idx % FEC_GROUP_SIZE as u16 != 0
+                || pkt.payload.len() < 2
+        } else {
+            pkt.frag_count == 0 || pkt.frag_idx >= pkt.frag_count
+        };
+        if invalid || pkt.frag_count as usize > MAX_FRAGS_PER_FRAME {
             return None;
         }
         if self.awaiting_keyframe && !pkt.keyframe {
@@ -429,42 +491,137 @@ impl Reassembler {
         if self.latest_completed.map(|lc| pkt.frame_id < lc).unwrap_or(false) {
             return None;
         }
-        let entry = self.partials.entry(pkt.frame_id).or_insert_with(|| Partial {
-            frag_count: pkt.frag_count,
-            keyframe: pkt.keyframe,
-            width: pkt.width as u32,
-            height: pkt.height as u32,
-            timestamp_ms: pkt.timestamp_ms,
-            parts: vec![None; pkt.frag_count as usize],
-            received: 0,
-            first_seen: now,
-        });
-        if entry.frag_count != pkt.frag_count {
-            return None;
-        }
-        let slot = &mut entry.parts[pkt.frag_idx as usize];
-        if slot.is_none() {
-            *slot = Some(pkt.payload);
-            entry.received += 1;
-        }
-        if entry.received == entry.frag_count as usize {
-            let done = self.partials.remove(&pkt.frame_id).expect("just inserted");
-            let mut data = Vec::new();
-            for part in done.parts.iter().flatten() {
-                data.extend_from_slice(part);
-            }
-            self.latest_completed = Some(pkt.frame_id);
-            if done.keyframe {
-                self.awaiting_keyframe = false;
-            }
-            return Some(CompletedFrame {
-                frame_id: pkt.frame_id,
-                timestamp_ms: done.timestamp_ms,
-                width: done.width,
-                height: done.height,
-                keyframe: done.keyframe,
-                data,
+        // Parity packets carry the *group* size in frag_count, data packets
+        // the frame size. Whichever arrives first creates the entry; a
+        // parity-created entry is resized by the first data packet (below).
+        let complete_now = {
+            let entry = self.partials.entry(pkt.frame_id).or_insert_with(|| Partial {
+                frag_count: pkt.frag_count,
+                keyframe: pkt.keyframe,
+                width: pkt.width as u32,
+                height: pkt.height as u32,
+                timestamp_ms: pkt.timestamp_ms,
+                parts: vec![None; pkt.frag_count as usize],
+                received: 0,
+                first_seen: now,
+                parity: HashMap::new(),
             });
+            if entry.frag_count != pkt.frag_count && !pkt.fec_parity {
+                return None;
+            }
+            if pkt.fec_parity {
+                // Entry may have been created by this parity packet with
+                // frag_count = group size; a later data packet with the real
+                // frame count would mismatch. Guard: treat parity-created
+                // entries by resizing when the first data packet arrives.
+                let orig_last =
+                    u16::from_le_bytes(pkt.payload[0..2].try_into().unwrap());
+                entry.parity.insert(
+                    pkt.frag_idx,
+                    (pkt.frag_count, orig_last, pkt.payload[2..].to_vec()),
+                );
+                entry.received == entry.frag_count as usize
+            } else {
+                // First data packet for a parity-created entry: fix sizing.
+                if entry.parts.iter().all(|p| p.is_none())
+                    && entry.received == 0
+                    && (entry.parts.len() as u16) < pkt.frag_count
+                {
+                    entry.frag_count = pkt.frag_count;
+                    entry.parts = vec![None; pkt.frag_count as usize];
+                    entry.keyframe = pkt.keyframe;
+                    entry.width = pkt.width as u32;
+                    entry.height = pkt.height as u32;
+                    entry.timestamp_ms = pkt.timestamp_ms;
+                } else if entry.frag_count != pkt.frag_count {
+                    return None;
+                }
+                let slot = &mut entry.parts[pkt.frag_idx as usize];
+                if slot.is_none() {
+                    *slot = Some(pkt.payload);
+                    entry.received += 1;
+                }
+                entry.received == entry.frag_count as usize
+            }
+        };
+        if complete_now {
+            return self.take_completed(pkt.frame_id);
+        }
+        self.try_recover(pkt.frame_id)
+    }
+
+    fn take_completed(&mut self, frame_id: u32) -> Option<CompletedFrame> {
+        let done = self.partials.remove(&frame_id)?;
+        let mut data = Vec::new();
+        for part in done.parts.iter().flatten() {
+            data.extend_from_slice(part);
+        }
+        self.latest_completed = Some(frame_id);
+        if done.keyframe {
+            self.awaiting_keyframe = false;
+        }
+        Some(CompletedFrame {
+            frame_id,
+            timestamp_ms: done.timestamp_ms,
+            width: done.width,
+            height: done.height,
+            keyframe: done.keyframe,
+            data,
+        })
+    }
+
+    /// XOR recovery: for each group with a stored parity packet and exactly
+    /// one missing data fragment, reconstruct it (parity XOR all present).
+    fn try_recover(&mut self, frame_id: u32) -> Option<CompletedFrame> {
+        let group_starts: Vec<u16> = self
+            .partials
+            .get(&frame_id)
+            .map(|p| p.parity.keys().copied().collect())
+            .unwrap_or_default();
+        for start in group_starts {
+            let recovered: Option<(u16, Vec<u8>)> = (|| {
+                let p = self.partials.get(&frame_id)?;
+                let (group_count, orig_last, xor) = p.parity.get(&start)?;
+                let end = (start + *group_count).min(p.frag_count);
+                let missing: Vec<u16> = (start..end)
+                    .filter(|i| p.parts[*i as usize].is_none())
+                    .collect();
+                if missing.len() != 1 {
+                    return None;
+                }
+                let m = missing[0];
+                let mut rec = xor.clone();
+                for i in start..end {
+                    if i != m {
+                        if let Some(part) = &p.parts[i as usize] {
+                            for (j, &b) in part.iter().enumerate() {
+                                if j < rec.len() {
+                                    rec[j] ^= b;
+                                }
+                            }
+                        }
+                    }
+                }
+                let expected = if m == p.frag_count - 1 {
+                    *orig_last as usize
+                } else {
+                    rec.len()
+                };
+                rec.truncate(expected.min(rec.len()));
+                Some((m, rec))
+            })();
+            let Some((missing_idx, payload)) = recovered else { continue };
+            let complete = {
+                let Some(p) = self.partials.get_mut(&frame_id) else { continue };
+                if p.parts[missing_idx as usize].is_none() {
+                    p.parts[missing_idx as usize] = Some(payload);
+                    p.received += 1;
+                }
+                p.received == p.frag_count as usize
+            };
+            if complete {
+                return self.take_completed(frame_id);
+            }
         }
         None
     }
@@ -483,6 +640,7 @@ mod tests {
             width: 640,
             height: 360,
             keyframe: frame == 1,
+            fec_parity: false,
             session_id: 0,
             payload: payload.to_vec(),
         }
@@ -515,6 +673,63 @@ mod tests {
         let mut bad2 = bytes;
         bad2[24] = 0xFF;
         assert_eq!(AudioPacket::decode(&bad2), None);
+    }
+
+    #[test]
+    fn fec_recovers_single_loss_and_counts_parity() {
+        // 2500 bytes = 3 fragments (1200+1200+100) + 1 parity packet.
+        let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let wires = fragment(0, 1, 0, 640, 360, true, &data);
+        let decoded: Vec<VideoPacket> =
+            wires.iter().map(|w| VideoPacket::decode(w).unwrap()).collect();
+        let parity: Vec<&VideoPacket> = decoded.iter().filter(|p| p.fec_parity).collect();
+        assert_eq!(parity.len(), 1);
+        assert_eq!(decoded.iter().filter(|p| !p.fec_parity).count(), 3);
+
+        // Drop fragment 1 (middle), deliver parity first (reordering): the
+        // group must still complete byte-identical via XOR recovery.
+        let mut r = Reassembler::new();
+        let mut done = None;
+        let order = [3usize, 0, 2]; // parity, frag0, frag2(last, short)
+        for &i in &order {
+            if let Some(c) = r.push(decoded[i].clone()) {
+                done = Some(c);
+            }
+        }
+        let done = done.expect("FEC must recover the single lost fragment");
+        assert_eq!(done.data, data);
+    }
+
+    #[test]
+    fn fec_cannot_recover_double_loss() {
+        let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let wires = fragment(0, 1, 0, 640, 360, true, &data);
+        let decoded: Vec<VideoPacket> =
+            wires.iter().map(|w| VideoPacket::decode(w).unwrap()).collect();
+        let mut r = Reassembler::new();
+        // Parity + only frag0: two fragments missing -> no recovery possible.
+        assert!(r.push(decoded[3].clone()).is_none());
+        assert!(r.push(decoded[0].clone()).is_none());
+        // Delivering frag1 leaves exactly one missing (frag2): recovery on
+        // data arrival completes the frame — frag2 itself never arrives.
+        let done = r.push(decoded[1].clone()).expect("FEC completes after frag1");
+        assert_eq!(done.data, data);
+        // A late frag2 for the completed frame is ignored (stale).
+        assert!(r.push(decoded[2].clone()).is_none());
+    }
+
+    #[test]
+    fn fragment_emits_parity_per_group() {
+        // 25_000 bytes = 21 fragments -> groups 10+10+1 -> 2 parity packets.
+        let wires = fragment(0, 1, 0, 640, 360, true, &vec![7u8; 25_000]);
+        let decoded: Vec<VideoPacket> =
+            wires.iter().map(|w| VideoPacket::decode(w).unwrap()).collect();
+        assert_eq!(decoded.iter().filter(|p| !p.fec_parity).count(), 21);
+        assert_eq!(decoded.iter().filter(|p| p.fec_parity).count(), 2);
+        // Parity roundtrip through flags.
+        let p = decoded.iter().find(|p| p.fec_parity).unwrap();
+        assert!(p.fec_parity && p.keyframe);
+        assert_eq!(p.frag_count, 10);
     }
 
     #[test]

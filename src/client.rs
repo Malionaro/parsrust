@@ -28,6 +28,8 @@ pub struct ClientConfig {
     pub todo_file: Option<String>,
     /// Receive (and in GUI mode play) audio when the host offers it.
     pub audio: bool,
+    /// Dev/test: drop this % of incoming video packets (deterministic LCG).
+    pub simulate_loss_percent: u32,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -159,7 +161,10 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         let writer2 = writer.clone();
         let proxy2 = proxy.clone();
         let queue2 = playback_queue.clone();
+        let sim_pct = cfg.simulate_loss_percent;
         std::thread::spawn(move || {
+            let mut loss_state: u32 = 0x1234_5678;
+            let mut last_feedback_at = Instant::now();
             let mut reassembler = Reassembler::with_session(session_id);
             let mut audio_dec: Option<crate::audio::OpusAudioDecoder> = None;
             let mut last_video_ts: Option<u64> = None;
@@ -188,7 +193,19 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                         } else {
                             0
                         };
-                        if magic == AUDIO_MAGIC {
+                        // Dev/test loss injection (video only; audio untouched
+                        // so sync measurement stays meaningful).
+                        let sim_drop = if magic == crate::protocol::VIDEO_MAGIC && sim_pct > 0 {
+                            loss_state = loss_state
+                                .wrapping_mul(1664525)
+                                .wrapping_add(1013904223);
+                            loss_state % 100 < sim_pct
+                        } else {
+                            false
+                        };
+                        if sim_drop {
+                            stats2.simulated_drops.fetch_add(1, Ordering::Relaxed);
+                        } else if magic == AUDIO_MAGIC {
                             if let Some(pkt) = AudioPacket::decode(&buf[..n]) {
                                 if pkt.session_id == session_id {
                                     if audio_dec.is_none() {
@@ -250,6 +267,8 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                                     if let Some(p) = &proxy2 {
                                         let _ = p.send_event(UserEvent::FrameReady);
                                     }
+                                } else {
+                                    stats2.decode_errors.fetch_add(1, Ordering::Relaxed);
                                 }
                                 // decode() == None on a complete frame: damaged chain,
                                 // the keyframe throttle below recovers it.
@@ -272,6 +291,19 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                     stats2.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut w) = writer2.lock() {
                         let _ = write_msg(&mut w, &ControlMsg::RequestKeyframe);
+                    }
+                }
+                // Quality feedback ~1/s -> host adaptive bitrate controller.
+                if now.duration_since(last_feedback_at) >= Duration::from_secs(1) {
+                    last_feedback_at = now;
+                    let fb = ControlMsg::Feedback {
+                        frames_completed: stats2.frames_decoded.load(Ordering::Relaxed),
+                        frames_dropped: reassembler.dropped_frames,
+                        keyframe_requests: stats2.keyframe_requests.load(Ordering::Relaxed),
+                        decode_errors: stats2.decode_errors.load(Ordering::Relaxed),
+                    };
+                    if let Ok(mut w) = writer2.lock() {
+                        let _ = write_msg(&mut w, &fb);
                     }
                 }
             }
@@ -329,9 +361,10 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
             }
         }
         let frames = stats.frames_decoded.load(Ordering::Relaxed);
-        println!("CLIENT_OK frames={frames} dropped={} keyframe_requests={}",
+        println!("CLIENT_OK frames={frames} dropped={} keyframe_requests={} sim_dropped={}",
             stats.dropped.load(Ordering::Relaxed),
-            stats.keyframe_requests.load(Ordering::Relaxed));
+            stats.keyframe_requests.load(Ordering::Relaxed),
+            stats.simulated_drops.load(Ordering::Relaxed));
         let a_samples = stats.audio_samples.load(Ordering::Relaxed);
         let a_energy = f64::from_bits(stats.audio_energy_bits.load(Ordering::Relaxed));
         let a_rms = if a_samples > 0 { (a_energy / a_samples as f64).sqrt() } else { 0.0 };

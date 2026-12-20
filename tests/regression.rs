@@ -111,7 +111,7 @@ fn fragment_rejects_oversized_frames() {
 fn packet_decode_rejects_truncated_and_lying_lengths() {
     let p = VideoPacket {
         frame_id: 1, timestamp_ms: 0, frag_idx: 0, frag_count: 1,
-        width: 64, height: 64, keyframe: true, session_id: 3,
+        width: 64, height: 64, keyframe: true, fec_parity: false, session_id: 3,
         payload: b"hello".to_vec(),
     };
     let bytes = p.encode();
@@ -356,6 +356,52 @@ fn pin_compare_is_exact() {
     assert!(!constant_time_eq("482910", "482911"));
     assert!(!constant_time_eq("482910", "48291"));
     assert!(!constant_time_eq("482910", "0482910"));
+}
+
+// --- Issue #6 FEC evidence: under deterministic 15% packet loss, XOR parity
+//     must complete strictly more frames than the same stream without parity
+//     packets, and completed frames must keep decoding (IDR every 4 frames). ---
+#[test]
+fn fec_recovers_more_frames_under_simulated_loss() {
+    use parsrust::capture::TestPatternSource as Tps;
+    use parsrust::protocol::VideoPacket as VP;
+    let mut src = Tps::new(256, 192);
+    // fps=2 -> intra period = 4 frames, so the decode chain re-syncs often.
+    let mut enc = VideoEncoder::new(4_000_000, 2).unwrap();
+    let mut wires_all: Vec<Vec<u8>> = Vec::new();
+    for i in 0..8u32 {
+        let f = src.next_frame(false).unwrap().unwrap();
+        let (bytes, is_key) = enc.encode(&f).unwrap();
+        wires_all.extend(fragment(42, i + 1, i as u64 * 500, f.width, f.height, is_key, &bytes));
+    }
+    fn run(wires: &[Vec<u8>], with_fec: bool) -> (usize, usize) {
+        let mut r = Reassembler::with_session(42);
+        let mut dec = VideoDecoder::new().unwrap();
+        let (mut completed, mut decoded) = (0usize, 0usize);
+        let mut state: u32 = 12_345;
+        for wire in wires {
+            let pkt = VP::decode(wire).unwrap();
+            if !with_fec && pkt.fec_parity {
+                continue;
+            }
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if state % 100 < 15 {
+                continue; // simulated transit loss
+            }
+            if let Some(done) = r.push(pkt) {
+                completed += 1;
+                if dec.decode(&done.data).is_some() {
+                    decoded += 1;
+                }
+            }
+        }
+        (completed, decoded)
+    }
+    let (c_fec, d_fec) = run(&wires_all, true);
+    let (c_no, d_no) = run(&wires_all, false);
+    assert!(c_fec > c_no, "FEC completed {c_fec} vs no-FEC {c_no}");
+    assert!(d_fec >= d_no, "FEC decoded {d_fec} vs no-FEC {d_no}");
+    assert!(c_fec >= 4, "expected most frames to recover across IDRs, got {c_fec}");
 }
 
 // --- Error: IDR detection used the wrong NAL type/base. ---

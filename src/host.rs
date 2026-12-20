@@ -325,6 +325,9 @@ fn handle_session(
     let stop = Arc::new(AtomicBool::new(false));
     let force_key = Arc::new(AtomicBool::new(true));
     let frames_sent = Arc::new(AtomicU64::new(0));
+    let target_bitrate = Arc::new(AtomicU64::new(
+        (cfg.bitrate_mbps * 1_000_000).max(100_000) as u64,
+    ));
     let bytes_sent = Arc::new(AtomicU64::new(0));
 
     let udp = bind_udp()?;
@@ -345,6 +348,7 @@ fn handle_session(
         let stop2 = stop.clone();
         let force2 = force_key.clone();
         let frames2 = frames_sent.clone();
+        let bitrate_target2 = target_bitrate.clone();
         let bytes2 = bytes_sent.clone();
         let writer2 = writer.clone();
         let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
@@ -382,6 +386,12 @@ fn handle_session(
                     std::thread::sleep(next_tick - now);
                 } else {
                     next_tick = now;
+                }
+                let target_bps = bitrate_target2.load(Ordering::SeqCst) as u32;
+                if target_bps != encoder.bitrate_bps() {
+                    if let Err(e) = encoder.set_bitrate(target_bps) {
+                        eprintln!("Bitrate-Wechsel fehlgeschlagen: {e:#}");
+                    }
                 }
                 let force_keyframe = force2.swap(false, Ordering::SeqCst);
                 let frame = match source.next_frame(force_keyframe) {
@@ -531,6 +541,9 @@ fn handle_session(
 
     // Input thread (this thread): TCP reader -> enigo.
     let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
+    let initial_bps = (cfg.bitrate_mbps * 1_000_000).max(100_000);
+    let mut bitrate_controller = BitrateController::new(initial_bps, initial_bps);
+    let mut prev_fb = (0u64, 0u64, 0u64); // completed, dropped, decode_errors
     loop {
         match reader.read_msg_result() {
             Ok(Some(msg)) => match msg {
@@ -541,6 +554,29 @@ fn handle_session(
                 }
                 ControlMsg::RequestKeyframe => force_key.store(true, Ordering::SeqCst),
                 ControlMsg::Reject { .. } | ControlMsg::Welcome { .. } | ControlMsg::Hello { .. } => {}
+                ControlMsg::Feedback {
+                    frames_completed,
+                    frames_dropped,
+                    decode_errors,
+                    ..
+                } => {
+                    let c_delta = frames_completed.saturating_sub(prev_fb.0);
+                    let d_delta = frames_dropped.saturating_sub(prev_fb.1);
+                    let e_delta = decode_errors.saturating_sub(prev_fb.2);
+                    prev_fb = (frames_completed, frames_dropped, decode_errors);
+                    if let Some(new_bps) = bitrate_controller
+                        .on_feedback(c_delta, d_delta, e_delta, Instant::now())
+                    {
+                        let total = c_delta + d_delta;
+                        let loss_pct =
+                            if total > 0 { d_delta as f64 * 100.0 / total as f64 } else { 0.0 };
+                        eprintln!(
+                            "Host: Bitrate angepasst auf {} kbit/s (Verlust {:.1}%, Decoder-Fehler +{}, Feedback completed+{} dropped+{})",
+                            new_bps / 1000, loss_pct, e_delta, c_delta, d_delta
+                        );
+                        target_bitrate.store(new_bps as u64, Ordering::SeqCst);
+                    }
+                }
                 ControlMsg::Stats { .. } => {}
             },
             Ok(None) => {
@@ -576,4 +612,123 @@ fn handle_session(
     println!("Neue PIN fuer die naechste Verbindung: {new_pin}");
     println!("  Client  : parsrust client --host {ip}:{port} --pin {new_pin}", ip = local_ip(), port = cfg.listen.rsplit(':').next().unwrap_or("47990"));
     Ok(())
+}
+
+/// Adaptive bitrate controller (Issue #6): reacts to client feedback windows.
+/// - loss > 5% or any decode error: step down 20% (at most every 2 s)
+/// - loss < 1% for 3 consecutive windows: step up 15%
+/// - 1–5% dead zone: hold (hysteresis against ping-pong)
+/// - clamped to [500 kbit/s, negotiated max]
+pub struct BitrateController {
+    current_bps: u32,
+    min_bps: u32,
+    max_bps: u32,
+    last_adjust: Instant,
+    good_streak: u32,
+}
+
+impl BitrateController {
+    pub fn new(initial_bps: u32, max_bps: u32) -> Self {
+        let max_bps = max_bps.max(500_000);
+        Self {
+            current_bps: initial_bps.clamp(500_000, max_bps),
+            min_bps: 500_000,
+            max_bps,
+            last_adjust: Instant::now(),
+            good_streak: 0,
+        }
+    }
+
+    pub fn current_bps(&self) -> u32 {
+        self.current_bps
+    }
+
+    /// Feed one feedback window (deltas since last feedback).
+    /// Returns Some(new_bps) when the target changed.
+    pub fn on_feedback(
+        &mut self,
+        completed_delta: u64,
+        dropped_delta: u64,
+        decode_errors_delta: u64,
+        now: Instant,
+    ) -> Option<u32> {
+        let total = completed_delta + dropped_delta;
+        if total == 0 {
+            return None;
+        }
+        if now.duration_since(self.last_adjust) < Duration::from_secs(2) {
+            return None; // cooldown
+        }
+        let loss = dropped_delta as f64 / total as f64;
+        let apply = |c: &mut Self, new_bps: u32, now: Instant| -> Option<u32> {
+            let new_bps = new_bps.clamp(c.min_bps, c.max_bps);
+            if new_bps != c.current_bps {
+                c.current_bps = new_bps;
+                c.last_adjust = now;
+                Some(new_bps)
+            } else {
+                None
+            }
+        };
+        if loss > 0.05 || decode_errors_delta > 0 {
+            self.good_streak = 0;
+            let new_bps = (self.current_bps as f64 * 0.8) as u32;
+            apply(self, new_bps, now)
+        } else if loss < 0.01 {
+            self.good_streak += 1;
+            if self.good_streak >= 3 {
+                self.good_streak = 0;
+                let new_bps = (self.current_bps as f64 * 1.15) as u32;
+                apply(self, new_bps, now)
+            } else {
+                None
+            }
+        } else {
+            self.good_streak = 0;
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration as D;
+
+    #[test]
+    fn bitrate_steps_down_on_loss_and_up_after_streak() {
+        let t0 = Instant::now();
+        let mut c = BitrateController::new(10_000_000, 10_000_000);
+        // Cooldown: immediate feedback is ignored.
+        assert_eq!(c.on_feedback(90, 10, 0, t0), None);
+        // 10% loss after cooldown: -20%.
+        assert_eq!(c.on_feedback(90, 10, 0, t0 + D::from_secs(3)), Some(8_000_000));
+        // Three clean windows (2 s apart) step back up 15%.
+        assert_eq!(c.on_feedback(100, 0, 0, t0 + D::from_secs(5)), None);
+        assert_eq!(c.on_feedback(100, 0, 0, t0 + D::from_secs(7)), None);
+        assert_eq!(c.on_feedback(100, 0, 0, t0 + D::from_secs(9)), Some(9_200_000));
+        // Dead zone (3% loss): hold.
+        assert_eq!(c.on_feedback(97, 3, 0, t0 + D::from_secs(11)), None);
+        assert_eq!(c.current_bps(), 9_200_000);
+    }
+
+    #[test]
+    fn bitrate_decode_error_steps_down_and_clamps() {
+        let t0 = Instant::now();
+        let mut c = BitrateController::new(600_000, 10_000_000);
+        // Decode error alone (no frame loss) still steps down, clamped to min.
+        assert_eq!(c.on_feedback(100, 0, 2, t0 + D::from_secs(3)), Some(500_000));
+        // Already at min: no further change reported.
+        assert_eq!(c.on_feedback(90, 10, 0, t0 + D::from_secs(5)), None);
+        // Max clamp: good streaks at max report no change.
+        let mut c2 = BitrateController::new(10_000_000, 10_000_000);
+        for i in 0..3 {
+            assert_eq!(
+                c2.on_feedback(100, 0, 0, t0 + D::from_secs(3 + i * 2)),
+                None,
+                "window {i}"
+            );
+        }
+        assert_eq!(c2.current_bps(), 10_000_000);
+    }
 }

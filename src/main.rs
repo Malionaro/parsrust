@@ -78,6 +78,9 @@ enum Command {
         /// Audio deaktivieren (Standard: an; GUI spielt ab, Headless misst nur)
         #[arg(long = "no-audio")]
         no_audio: bool,
+        /// Dev/Test: simuliert UDP-Paketverlust auf dem Empfangsweg (Prozent)
+        #[arg(long = "simulate-loss", default_value_t = 0)]
+        simulate_loss: u32,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -106,7 +109,7 @@ fn main() {
                 capture,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -117,6 +120,7 @@ fn main() {
                 seconds,
                 todo_file,
                 audio: !no_audio,
+                simulate_loss_percent: simulate_loss.min(90),
             })
         }
         Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),
