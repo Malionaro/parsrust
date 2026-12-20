@@ -40,12 +40,15 @@ pub struct SidebarLayout {
 }
 
 pub fn sidebar_layout(win_w: u32, scale_factor: f64) -> (SidebarLayout, u32) {
-    if win_w < 520 {
+    // Below 560px the sidebar would squeeze the video too much; also this
+    // avoids clamp(min > max) at widths 520..=539 (win_w/3 < 180) - regression.
+    if win_w < 560 {
         let l = SidebarLayout { sidebar_w: 0, list_top: 0, row_h: 0, font_scale: 2 };
         return (l, win_w);
     }
     let font_scale = ((scale_factor * 2.0).round() as u32).clamp(2, 3);
-    let sidebar_w = ((SIDEBAR_LOGICAL_W * scale_factor).round() as u32).clamp(180, win_w / 3);
+    let sidebar_w = ((SIDEBAR_LOGICAL_W * scale_factor).round() as u32)
+        .clamp(180, (win_w / 3).max(180));
     let list_top = 16 + 16 * font_scale;
     let row_h = 8 * font_scale + 12;
     (SidebarLayout { sidebar_w, list_top, row_h, font_scale }, win_w - sidebar_w)
@@ -361,8 +364,14 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 // Sidebar clicks toggle todos LOCALLY (never forwarded to host).
                 if state == ElementState::Pressed && button == WB::Left {
                     if let Some(idx) = todo_index_at(x, y, size.width, win.scale_factor()) {
+                        let (layout2, _) = sidebar_layout(size.width, win.scale_factor());
                         let mut list = self.todo.lock().unwrap();
-                        if list.toggle_index(idx) {
+                        // Only toggle rows that are actually visible (not the
+                        // stats area below the list, not clipped rows).
+                        let row_visible = idx < list.items.len()
+                            && layout2.list_top + idx as u32 * layout2.row_h + layout2.row_h
+                                <= size.height;
+                        if row_visible && list.toggle_index(idx) {
                             if let Err(e) = list.save(&self.todo_path) {
                                 eprintln!("todo save: {e}");
                             }

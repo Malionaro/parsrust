@@ -316,6 +316,46 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
     let _ = tcp.write_all(&[]);
 }
 
+// --- Errors (Advisor re-audit P0): sidebar clamp panicked at widths
+//     520..=539 (win_w/3 < 180 minimum), blank-line recursion in
+//     read_msg_result, and non-constant-time PIN compare. ---
+#[test]
+fn sidebar_layout_no_panic_at_boundary_widths() {
+    for w in [520u32, 530, 539, 540, 559, 560, 561, 600] {
+        let (l, stream_w) = sidebar_layout(w, 1.0);
+        assert_eq!(l.sidebar_w + stream_w, w, "width {w}");
+        if w < 560 {
+            assert_eq!(l.sidebar_w, 0, "width {w} must have no sidebar");
+        } else {
+            assert!(l.sidebar_w >= 180, "width {w} sidebar too small: {}", l.sidebar_w);
+        }
+        // Hit-testing must never panic either.
+        let _ = todo_index_at(w as f64, 100.0, w, 1.0);
+        let _ = todo_index_at(w as f64, 100.0, w, 2.0);
+    }
+}
+
+#[test]
+fn msg_reader_survives_blank_line_flood() {
+    // 20k blank lines used to recurse once per line (stack growth).
+    let mut data = "\n".repeat(20_000);
+    let msg = ControlMsg::RequestKeyframe;
+    data.push_str(&serde_json::to_string(&msg).unwrap());
+    data.push('\n');
+    let mut r = MsgReader::new(Cursor::new(data.into_bytes()));
+    assert!(matches!(r.read_msg_result().unwrap(), Some(ControlMsg::RequestKeyframe)));
+}
+
+#[test]
+fn pin_compare_is_exact() {
+    use parsrust::host::constant_time_eq;
+    assert!(constant_time_eq("482910", "482910"));
+    assert!(constant_time_eq("", ""));
+    assert!(!constant_time_eq("482910", "482911"));
+    assert!(!constant_time_eq("482910", "48291"));
+    assert!(!constant_time_eq("482910", "0482910"));
+}
+
 // --- Error: IDR detection used the wrong NAL type/base. ---
 #[test]
 fn nal_idr_detection_cases() {

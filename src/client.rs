@@ -114,7 +114,9 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                     {
-                        continue; // a timeout is not a disconnect
+                        // A timeout is not a disconnect (and never busy-spin).
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
                     Err(e) => {
                         eprintln!("Client: TCP-Lesefehler {e} (kind={:?})", e.kind());

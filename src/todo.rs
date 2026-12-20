@@ -73,7 +73,9 @@ impl TodoList {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension("json.tmp");
+        // Unique temp name: terminal UI and client sidebar are separate
+        // processes sharing this file and must not collide on rename.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&tmp, path).context("writing todo file")?;
         Ok(())

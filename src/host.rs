@@ -12,7 +12,7 @@ use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -32,13 +32,31 @@ struct PinState {
     wrong_attempts: u32,
 }
 
-fn pseudo_random_u64() -> u64 {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+/// OS CSPRNG bytes (PIN/session material must never come from a clock+PID
+/// construction a LAN attacker could enumerate - Advisor P0).
+fn os_random_bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).expect("OS random source unavailable");
+    buf
+}
+
+fn generate_pin_value() -> String {
+    let b = os_random_bytes::<4>();
+    format!("{:06}", u32::from_le_bytes(b) % 1_000_000)
+}
+
+/// Constant-time equality for the PIN comparison (length is public: 6 digits).
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let mut acc: u8 = if x.len() == y.len() { 0 } else { 1 };
+    for i in 0..x.len().max(y.len()) {
+        acc |= x.get(i).copied().unwrap_or(0) ^ y.get(i).copied().unwrap_or(0);
+    }
+    acc == 0
 }
 
 fn generate_pin(state: &Arc<Mutex<PinState>>) -> String {
-    let pin = format!("{:06}", pseudo_random_u64() % 1_000_000);
+    let pin = generate_pin_value();
     let mut s = state.lock().unwrap();
     s.pin = pin.clone();
     s.wrong_attempts = 0;
@@ -69,6 +87,12 @@ pub fn bind_udp() -> Result<UdpSocket> {
 }
 
 pub fn run_host(cfg: HostConfig) -> Result<()> {
+    // DPI awareness BEFORE any monitor enumeration/capture in this process,
+    // otherwise at 125/150% scaling xcap coords and SendInput coords diverge.
+    #[cfg(windows)]
+    {
+        let _ = enigo::set_dpi_awareness();
+    }
     let listener = TcpListener::bind(&cfg.listen)
         .with_context(|| format!("cannot bind {}", cfg.listen))?;
     listener.set_nonblocking(true).ok();
@@ -221,7 +245,7 @@ fn handle_session(
     // PIN check (global attempt limit: 5 wrong = new PIN).
     let pin_ok = {
         let s = pin_state.lock().unwrap();
-        pin == s.pin
+        constant_time_eq(&pin, &s.pin)
     };
     if !pin_ok {
         let mut new_pin_msg = None;
@@ -229,7 +253,7 @@ fn handle_session(
             let mut s = pin_state.lock().unwrap();
             s.wrong_attempts += 1;
             if s.wrong_attempts >= 5 {
-                s.pin = format!("{:06}", pseudo_random_u64() % 1_000_000);
+                s.pin = generate_pin_value();
                 s.wrong_attempts = 0;
                 new_pin_msg = Some(s.pin.clone());
             }
@@ -252,8 +276,8 @@ fn handle_session(
 
     stream.set_read_timeout(None).ok();
 
-    let session_id = (pseudo_random_u64() >> 32) as u32 | 1;
-    let session = format!("{:016x}", pseudo_random_u64());
+    let session_id = u32::from_le_bytes(os_random_bytes::<4>()) | 1;
+    let session: String = os_random_bytes::<16>().iter().map(|b| format!("{b:02x}")).collect();
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
 
     let stop = Arc::new(AtomicBool::new(false));

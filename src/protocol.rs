@@ -109,22 +109,26 @@ impl<R: Read> MsgReader<R> {
     /// Distinguishes EOF (`Ok(None)`) from parse/protocol errors (`Err`) -
     /// a dropped connection must not look identical to a malformed message.
     pub fn read_msg_result(&mut self) -> std::io::Result<Option<ControlMsg>> {
-        let mut line = String::new();
-        let mut limited = self.inner.by_ref().take(MAX_TCP_LINE as u64 + 1);
-        let n = limited.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+        // Loop (not recursion) over blank lines: a peer flooding "\n" before
+        // the handshake must not grow the stack (Advisor P0 regression).
+        loop {
+            let mut line = String::new();
+            let mut limited = self.inner.by_ref().take(MAX_TCP_LINE as u64 + 1);
+            let n = limited.read_line(&mut line)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if line.len() > MAX_TCP_LINE {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "control line too long"));
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return serde_json::from_str(trimmed)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
         }
-        if line.len() > MAX_TCP_LINE {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "control line too long"));
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return self.read_msg_result();
-        }
-        serde_json::from_str(trimmed)
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
 
     pub fn read_msg(&mut self) -> Option<ControlMsg> {
