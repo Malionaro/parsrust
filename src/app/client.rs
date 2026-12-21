@@ -44,6 +44,10 @@ pub struct ClientConfig {
     pub accept_host_key: bool,
     /// Poll a physical gamepad (gilrs/XInput) and forward states to the host.
     pub gamepad: bool,
+    /// Force the Parsec-like launcher (start screen) before connecting.
+    pub launcher: bool,
+    /// Never show the launcher — connect directly (scripts/demos/reconnect).
+    pub no_launcher: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -117,7 +121,47 @@ fn prompt_pin() -> String {
     line.trim().to_string()
 }
 
-pub fn run_client(cfg: ClientConfig) -> Result<()> {
+pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
+    // Parsec-like start screen: in GUI mode without an explicit host (or when
+    // --launcher is given) show the launcher first; the video window only
+    // appears after the user picks a computer and clicks "Verbinden".
+    #[cfg(windows)]
+    let want_launcher = !cfg.headless
+        && !cfg.no_launcher
+        && (cfg.launcher || (cfg.host.trim().is_empty() && !cfg.discover));
+    #[cfg(not(windows))]
+    let want_launcher = false;
+    if want_launcher {
+        let params = crate::launcher::LaunchParams {
+            host: cfg.host.clone(),
+            pin: cfg.pin.clone(),
+            fps: cfg.fps,
+            bitrate_mbps: cfg.bitrate_mbps,
+            audio: cfg.audio,
+            native_sidebar: cfg.native_sidebar,
+            proto_v2: cfg.proto_v2,
+        };
+        match crate::launcher::run_launcher(params)? {
+            Some(choice) => {
+                cfg.host = choice.host;
+                cfg.pin = choice.pin;
+                cfg.fps = choice.fps;
+                cfg.bitrate_mbps = choice.bitrate_mbps;
+                cfg.audio = choice.audio;
+                cfg.native_sidebar = choice.native_sidebar;
+                cfg.proto_v2 = choice.proto_v2;
+                cfg.discover = false;
+                // The user explicitly picked this host in the GUI and pressed
+                // Connect: TOFU like Parsec's first-connect pairing (the key
+                // is still stored in known_hosts and pinned from then on).
+                cfg.accept_host_key = true;
+            }
+            None => {
+                println!("Launcher geschlossen – keine Verbindung aufgebaut.");
+                return Ok(());
+            }
+        }
+    }
     let pin = if cfg.pin.trim().is_empty() { prompt_pin() } else { cfg.pin.clone() };
     let pin_for_launch = pin.clone(); // Hello below moves `pin`
     let host_target: String = if cfg.discover {
@@ -647,6 +691,8 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
     if cfg.gamepad {
         launch_args.push("--gamepad".into());
     }
+    // Reconnect-restart must go straight to the stream, not the launcher.
+    launch_args.push("--no-launcher".into());
     if cfg.simulate_loss_percent > 0 {
         launch_args.push("--simulate-loss".into());
         launch_args.push(cfg.simulate_loss_percent.to_string());

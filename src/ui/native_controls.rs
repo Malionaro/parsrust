@@ -301,6 +301,9 @@ struct DrawItemStruct {
     ctl_id: u32,
     item_state: u32,
     item_action: u32,
+    // 8 zero bytes before hwndItem (byte-dumped empirically, same fix as
+    // in launcher.rs) — otherwise rcItem is garbage and buttons render blank.
+    _pad: u64,
     hwnd_item: *mut c_void,
     hdc: *mut c_void,
     rc_item: Rect,

@@ -10,8 +10,9 @@ use parsrust::protocol::DEFAULT_PORT;
     about = "ParsRust - Open-Source-Parsec-Alternative in Rust: Remote-Desktop-Streaming (Host + Client)"
 )]
 struct Cli {
+    /// No subcommand = ParsRust launcher (double-click friendly start screen).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -126,6 +127,12 @@ enum Command {
         /// Physikalischen Gamepad pollen (gilrs/XInput) und an den Host senden
         #[arg(long)]
         gamepad: bool,
+        /// Startbildschirm (Computers + Einstellungen) vor dem Verbinden zeigen
+        #[arg(long)]
+        launcher: bool,
+        /// Startbildschirm ueberspringen, direkt verbinden (Demos/Skripte)
+        #[arg(long = "no-launcher")]
+        no_launcher: bool,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -140,7 +147,29 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad } => {
+        // Double-click / no arguments: Parsec-like launcher start screen.
+        None => parsrust::client::run_client(parsrust::client::ClientConfig {
+            host: String::new(),
+            pin: String::new(),
+            fps: 60,
+            bitrate_mbps: 10,
+            headless: false,
+            save_frame: None,
+            seconds: 0,
+            todo_file: None,
+            audio: true,
+            simulate_loss_percent: 0,
+            discover: false,
+            native_sidebar: true,
+            proto_v2: true,
+            host_key: None,
+            expect_fingerprint: None,
+            accept_host_key: false,
+            gamepad: false,
+            launcher: true,
+            no_launcher: false,
+        }),
+        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad }) => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -160,7 +189,7 @@ fn main() {
                 gamepad,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad } => {
+        Some(Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad, launcher, no_launcher }) => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -179,10 +208,12 @@ fn main() {
                 expect_fingerprint,
                 accept_host_key,
                 gamepad,
+                launcher,
+                no_launcher,
             })
         }
-        Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),
-        Command::Selftest => parsrust::selftest::run(),
+        Some(Command::Todo { file }) => parsrust::todo::run_todo(file.as_deref()),
+        Some(Command::Selftest) => parsrust::selftest::run(),
     };
     if let Err(e) = result {
         eprintln!("Fehler: {e:#}");
