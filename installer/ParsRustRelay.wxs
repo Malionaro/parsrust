@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ParsRust Relay"
+           Manufacturer="ParsRust"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="4E91A2B7-3C5D-4F80-B129-7A6E5D4C3B21"
+           Scope="perMachine"
+           Language="1031"
+           Codepage="1252">
+
+    <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von ParsRust Relay ist bereits installiert." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+
+    <Property Id="RELAYPORT" Value="47998" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Malionaro/parsrust" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ParsRustRelay" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="ParsRust Relay" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="RelayFiles" Directory="INSTALLFOLDER">
+      <Component Id="RelayExecutable" Guid="8A2B3C4D-5E6F-4789-90AB-CDEF12345678">
+        <File Id="ParsRust.exe" Source="$(var.BackendExe)" KeyPath="yes">
+          <Shortcut Id="RelayStartShortcut"
+                    Directory="ApplicationProgramsFolder"
+                    Name="ParsRust Relay starten"
+                    Arguments="relay --listen 0.0.0.0:[RELAYPORT]"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="no" />
+        </File>
+        <RemoveFolder Id="RemoveApplicationProgramsFolder"
+                      Directory="ApplicationProgramsFolder"
+                      On="uninstall" />
+      </Component>
+      <Component Id="RelayHelperScript" Guid="9B3C4D5E-6F70-4890-A1BC-DEF123456789">
+        <File Id="install_relay_windows.ps1" Source="$(var.RelayScript)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Firewall rules for TCP + UDP on port 47998 -->
+    <CustomAction Id="AddFirewallTcp"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="netsh advfirewall firewall add rule name=&quot;ParsRust Relay TCP&quot; dir=in action=allow protocol=TCP localport=[RELAYPORT] profile=any"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="AddFirewallUdp"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="netsh advfirewall firewall add rule name=&quot;ParsRust Relay UDP&quot; dir=in action=allow protocol=UDP localport=[RELAYPORT] profile=any"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="RemoveFirewallTcp"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="netsh advfirewall firewall delete rule name=&quot;ParsRust Relay TCP&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="RemoveFirewallUdp"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="netsh advfirewall firewall delete rule name=&quot;ParsRust Relay UDP&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="AddFirewallTcp" After="InstallFiles" Condition="NOT Installed" />
+      <Custom Action="AddFirewallUdp" After="AddFirewallTcp" Condition="NOT Installed" />
+      <Custom Action="RemoveFirewallTcp" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RemoveFirewallUdp" After="RemoveFirewallTcp" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <Feature Id="ProductFeature" Title="ParsRust Relay" Level="1">
+      <ComponentGroupRef Id="RelayFiles" />
+    </Feature>
+  </Package>
+</Wix>
