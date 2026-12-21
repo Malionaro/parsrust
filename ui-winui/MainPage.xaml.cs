@@ -18,6 +18,7 @@ public sealed partial class MainPage : Page
 {
     private BackendSession? _session;
     private Process? _hostProc;
+    private StreamWriter? _hostStdin;
     private SoftwareBitmapSource? _sbs;
     private int _fw, _fh;
     private bool _inViewer;
@@ -184,6 +185,9 @@ public sealed partial class MainPage : Page
 
     private void StopHostProcess()
     {
+        var stdin = _hostStdin;
+        _hostStdin = null;
+        try { stdin?.Dispose(); } catch { }
         var proc = _hostProc;
         _hostProc = null;
         try
@@ -193,7 +197,23 @@ public sealed partial class MainPage : Page
         }
         catch { }
         try { proc?.Dispose(); } catch { }
+        ApprovalBar.IsOpen = false;
     }
+
+    private void RespondApproval(bool accept)
+    {
+        ApprovalBar.IsOpen = false;
+        try
+        {
+            _hostStdin?.WriteLine(accept ? "y" : "n");
+            _hostStdin?.Flush();
+            TxtHostStatus.Text = accept ? "Verbindung angenommen …" : "Verbindung abgelehnt.";
+        }
+        catch { }
+    }
+
+    private void BtnApproveHost_Click(object sender, RoutedEventArgs e) => RespondApproval(true);
+    private void BtnDenyHost_Click(object sender, RoutedEventArgs e) => RespondApproval(false);
 
     private void BtnStartHost_Click(object sender, RoutedEventArgs e)
     {
@@ -203,9 +223,11 @@ public sealed partial class MainPage : Page
             var psi = new ProcessStartInfo(BackendSession.ResolveBackendPath())
             {
                 UseShellExecute = false,
+                RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
+                StandardInputEncoding = new UTF8Encoding(false),
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
@@ -216,6 +238,7 @@ public sealed partial class MainPage : Page
             psi.ArgumentList.Add(((int)BitrateSlider.Value).ToString());
             if (!ToggleAudio.IsOn) psi.ArgumentList.Add("--no-audio");
             if (!ToggleProtoV2.IsOn) psi.ArgumentList.Add("--no-proto-v2");
+            if (ToggleAutoAccept.IsOn) psi.ArgumentList.Add("--auto-accept");
             var (relaySrv, relayCode) = GetActiveRelay();
             if (relaySrv != null && relayCode != null)
             {
@@ -225,6 +248,7 @@ public sealed partial class MainPage : Page
             var proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("Host-Prozess konnte nicht gestartet werden.");
             _hostProc = proc;
+            _hostStdin = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
             TxtHostLog.Text = "";
             ClearHostInfo();
             TxtHostStatus.Text = "Startet …";
@@ -289,6 +313,18 @@ public sealed partial class MainPage : Page
 
     private void AppendHostLog(string line)
     {
+        if (line.StartsWith("PARSRUST_APPROVAL_REQUEST:", StringComparison.Ordinal))
+        {
+            var peer = line["PARSRUST_APPROVAL_REQUEST:".Length..].Trim();
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                ApprovalBar.Message = $"Verbindungsanfrage von {peer} — annehmen?";
+                ApprovalBar.IsOpen = true;
+                TxtHostStatus.Text = $"Warte auf Bestätigung für {peer} …";
+                SelectNav("host");
+            });
+            return;
+        }
         AppendLog("[host] " + line);
         DispatcherQueue.TryEnqueue(() =>
         {

@@ -556,3 +556,23 @@ fn nal_idr_detection_cases() {
     assert!(!nal_is_idr(&[]));
     assert!(!nal_is_idr(&[0, 0, 1]));
 }
+
+// --- Error: When a host is busy, it sends a plaintext JSON Reject line before
+//     the Noise handshake; reading `{"` as u16 BE yielded "31522 Byte > Cap 2048". ---
+#[test]
+fn read_len_prefixed_decodes_plaintext_json_reject() {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = s.write_all(b"{\"type\":\"reject\",\"message\":\"Host ist bereits mit einem Client verbunden (busy)\"}\n");
+            let _ = s.flush();
+        }
+    });
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    let err = parsrust::crypto::read_len_prefixed(&mut client, 2048).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Host ist bereits mit einem Client verbunden (busy)"), "unexpected error: {msg}");
+    assert!(!msg.contains("31522"), "raw length leaked: {msg}");
+}

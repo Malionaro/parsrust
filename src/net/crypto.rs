@@ -523,6 +523,31 @@ pub fn read_len_prefixed(stream: &mut TcpStream, cap: usize) -> anyhow::Result<V
         .read_exact(&mut len_bytes)
         .context("len-prefix lesen fehlgeschlagen")?;
     let len = u16::from_be_bytes(len_bytes) as usize;
+    if len_bytes == *b"{\"" {
+        // Host sent a plaintext JSON line (e.g. Reject/busy) instead of a
+        // Noise handshake message. Read the line and surface its message.
+        let mut buf = len_bytes.to_vec();
+        let mut b = [0u8; 1];
+        while buf.len() < 512 {
+            match stream.read(&mut b) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    buf.push(b[0]);
+                }
+                Err(_) => break,
+            }
+        }
+        let line = String::from_utf8_lossy(&buf).trim().to_string();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+            if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+                anyhow::bail!("Host lehnt ab: {msg}");
+            }
+        }
+        anyhow::bail!("Host hat Klartext statt Noise-Handshake gesendet: {line}");
+    }
     anyhow::ensure!(
         len <= cap,
         "len-prefixed Nachricht zu gross: {len} Byte > Cap {cap}"

@@ -524,6 +524,9 @@ fn approve_operator(peer: SocketAddr, auto_accept: bool) -> bool {
     if auto_accept {
         return true;
     }
+    // Emit a newline-terminated marker so external UIs (WinUI 3) reading
+    // stdout line-by-line see the approval request immediately.
+    println!("PARSRUST_APPROVAL_REQUEST:{peer}");
     print!("Verbindung von {peer} anfragen. Annehmen? [y/N] ");
     std::io::stdout().flush().ok();
     let mut line = String::new();
