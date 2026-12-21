@@ -11,10 +11,14 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum UserEvent {
     FrameReady,
     Disconnected,
+    Cursor {
+        visible: bool,
+        shape: crate::protocol::CursorShape,
+    },
 }
 
 #[derive(Default)]
@@ -174,12 +178,66 @@ struct App {
     in_sidebar: bool,
     relative_mode: bool,
     rel_accum: (f64, f64),
+    cursor_cache: std::collections::HashMap<u64, winit::window::CustomCursor>,
+    remote_cursor: Option<(bool, crate::protocol::CursorShape)>,
 }
 
 impl App {
+    /// Apply the current remote cursor (or local default over the sidebar)
+    /// to the window. No-op in relative mode (cursor is grabbed/hidden).
+    fn apply_cursor(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        if self.relative_mode {
+            return;
+        }
+        let Some(window) = self.window.clone() else { return };
+        if self.in_sidebar {
+            window.set_cursor_visible(true);
+            window.set_cursor(winit::window::CursorIcon::Default);
+            return;
+        }
+        let Some((visible, shape)) = self.remote_cursor.clone() else {
+            return;
+        };
+        if !visible {
+            window.set_cursor_visible(false);
+            return;
+        }
+        window.set_cursor_visible(true);
+        use crate::protocol::CursorShape;
+        match shape {
+            CursorShape::Icon { icon } => {
+                window.set_cursor(icon_from_name(&icon));
+            }
+            CursorShape::Custom { id, w: iw, h: ih, hotspot_x, hotspot_y, rgba_b64 } => {
+                if let Some(cached) = self.cursor_cache.get(&id) {
+                    window.set_cursor(cached.clone());
+                    return;
+                }
+                use base64::Engine as _;
+                let Ok(rgba) = base64::engine::general_purpose::STANDARD.decode(&rgba_b64)
+                else {
+                    return;
+                };
+                if rgba.len() != (iw as usize) * (ih as usize) * 4 {
+                    return;
+                }
+                if let Ok(src) =
+                    winit::window::CustomCursor::from_rgba(rgba, iw, ih, hotspot_x, hotspot_y)
+                {
+                    let c = el.create_custom_cursor(src);
+                    if self.cursor_cache.len() > 32 {
+                        self.cursor_cache.clear();
+                    }
+                    self.cursor_cache.insert(id, c.clone());
+                    window.set_cursor(c);
+                }
+            }
+        }
+    }
+
     /// Toggle FPS relative-mouse mode: grab the cursor and report raw
     /// deltas (DeviceEvent::MouseMotion) instead of absolute positions.
-    fn set_relative_mode(&mut self, on: bool) {
+    fn set_relative_mode(&mut self, on: bool, el: &winit::event_loop::ActiveEventLoop) {
         if self.relative_mode == on {
             return;
         }
@@ -203,6 +261,7 @@ impl App {
         }
         if !on {
             self.send_input(InputEvent::ReleaseAll);
+            self.apply_cursor(el);
         }
     }
 
@@ -381,6 +440,10 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 self.send_input(InputEvent::ReleaseAll);
                 _el_exit(_el);
             }
+            UserEvent::Cursor { visible, shape } => {
+                self.remote_cursor = Some((visible, shape));
+                self.apply_cursor(_el);
+            }
         }
     }
 
@@ -425,7 +488,7 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
-                self.set_relative_mode(false);
+                self.set_relative_mode(false, event_loop);
                 self.send_input(InputEvent::ReleaseAll);
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => self.draw(),
@@ -441,8 +504,13 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                     if !self.in_sidebar {
                         self.in_sidebar = true;
                         self.send_input(InputEvent::MouseLeave);
+                        self.apply_cursor(event_loop);
                     }
                 } else {
+                    if self.in_sidebar {
+                        self.in_sidebar = false;
+                        self.apply_cursor(event_loop);
+                    }
                     self.in_sidebar = false;
                     if let Some((nx, ny)) = self.normalized_pos(position.x, position.y) {
                         self.send_input(InputEvent::MouseMove { x: nx, y: ny });
@@ -526,11 +594,11 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 if key.state == ElementState::Pressed {
                     if code == winit::keyboard::KeyCode::ScrollLock {
                         let on = !self.relative_mode;
-                        self.set_relative_mode(on);
+                        self.set_relative_mode(on, event_loop);
                         return;
                     }
                     if self.relative_mode && code == winit::keyboard::KeyCode::Escape {
-                        self.set_relative_mode(false);
+                        self.set_relative_mode(false, event_loop);
                         return;
                     }
                 }
@@ -547,6 +615,34 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
 
 fn _el_exit(el: &winit::event_loop::ActiveEventLoop) {
     el.exit();
+}
+
+/// Map a protocol icon name to a winit standard cursor.
+pub fn icon_from_name(name: &str) -> winit::window::CursorIcon {
+    use winit::window::CursorIcon as I;
+    match name {
+        "pointer" | "hand" => I::Pointer,
+        "text" => I::Text,
+        "wait" => I::Wait,
+        "progress" => I::Progress,
+        "crosshair" => I::Crosshair,
+        "move" => I::Move,
+        "grab" => I::Grab,
+        "grabbing" => I::Grabbing,
+        "ns-resize" => I::NsResize,
+        "ew-resize" => I::EwResize,
+        "ne-resize" => I::NeResize,
+        "nw-resize" => I::NwResize,
+        "se-resize" => I::SeResize,
+        "sw-resize" => I::SwResize,
+        "col-resize" => I::ColResize,
+        "row-resize" => I::RowResize,
+        "not-allowed" => I::NotAllowed,
+        "zoom-in" => I::ZoomIn,
+        "zoom-out" => I::ZoomOut,
+        "help" => I::Help,
+        _ => I::Default,
+    }
 }
 
 pub fn map_keycode(code: winit::keyboard::KeyCode) -> Option<RemoteKey> {
@@ -635,6 +731,8 @@ pub fn run(
         in_sidebar: false,
         relative_mode: false,
         rel_accum: (0.0, 0.0),
+        cursor_cache: std::collections::HashMap::new(),
+        remote_cursor: None,
     };
     event_loop.run_app(&mut app).context("winit event loop")?;
     stop.store(true, Ordering::SeqCst);
@@ -684,6 +782,18 @@ mod tests {
         assert!(w <= 1600.001 && h <= 960.001, "{w}x{h}");
         let video_w = w - SIDEBAR_LOGICAL_W;
         assert!((video_w / h - 16.0 / 9.0).abs() < 0.01, "aspect preserved: {video_w}/{h}");
+    }
+
+    #[test]
+    fn icon_name_mapping() {
+        let dbg = |n: &str| format!("{:?}", icon_from_name(n));
+        assert_eq!(dbg("default"), "Default");
+        assert_eq!(dbg("pointer"), "Pointer");
+        assert_eq!(dbg("text"), "Text");
+        assert_eq!(dbg("wait"), "Wait");
+        assert_eq!(dbg("ns-resize"), "NsResize");
+        assert_eq!(dbg("ew-resize"), "EwResize");
+        assert_eq!(dbg("bogus-name"), "Default");
     }
 
     #[test]

@@ -65,6 +65,28 @@ pub enum ControlMsg {
         frames_sent: u64,
         bytes_sent: u64,
     },
+    /// Host -> client cursor state (Issue #9), sent only on change (~20 Hz poll).
+    Cursor {
+        visible: bool,
+        shape: CursorShape,
+    },
+}
+
+/// Cursor appearance from the host (DXGI frames carry no cursor).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CursorShape {
+    /// Named standard shape ("default", "pointer", "text", "wait", ...).
+    Icon { icon: String },
+    /// Full cursor bitmap (RGBA, base64), hotspot in pixels.
+    Custom {
+        id: u64,
+        w: u16,
+        h: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba_b64: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -415,6 +437,9 @@ struct Partial {
     parts: Vec<Option<Vec<u8>>>,
     received: usize,
     first_seen: Instant,
+    /// True once a data packet created/resized this entry; parity-only
+    /// entries must never complete via FEC alone.
+    sized_by_data: bool,
     /// FEC parity by group start: (group_count, orig_last_len, xor_bytes).
     parity: HashMap<u16, (u16, u16, Vec<u8>)>,
 }
@@ -519,6 +544,7 @@ impl Reassembler {
                 parts: vec![None; pkt.frag_count as usize],
                 received: 0,
                 first_seen: now,
+                sized_by_data: !pkt.fec_parity,
                 parity: HashMap::new(),
             });
             if pkt.fec_parity {
@@ -528,10 +554,13 @@ impl Reassembler {
                 // entries by resizing when the first data packet arrives.
                 let orig_last =
                     u16::from_le_bytes(pkt.payload[0..2].try_into().unwrap());
-                entry.parity.insert(
-                    pkt.frag_idx,
-                    (pkt.frag_count, orig_last, pkt.payload[2..].to_vec()),
-                );
+                // DoS cap: never store thousands of parity entries per frame.
+                if entry.parity.len() < MAX_FRAGS_PER_FRAME / FEC_GROUP_SIZE + 1 {
+                    entry.parity.insert(
+                        pkt.frag_idx,
+                        (pkt.frag_count, orig_last, pkt.payload[2..].to_vec()),
+                    );
+                }
                 entry.received == entry.frag_count as usize
             } else {
                 // First data packet for a parity-created entry: resize to the
@@ -546,6 +575,8 @@ impl Reassembler {
                     entry.width = pkt.width as u32;
                     entry.height = pkt.height as u32;
                     entry.timestamp_ms = pkt.timestamp_ms;
+                    entry.sized_by_data = true;
+                    entry.parity.retain(|start, _| *start < pkt.frag_count);
                 } else if entry.frag_count != pkt.frag_count {
                     return None;
                 }
@@ -554,6 +585,9 @@ impl Reassembler {
                     *slot = Some(pkt.payload);
                     entry.received += 1;
                 }
+                // Also set when no resize was needed (parts.len() happened
+                // to match pkt.frag_count for a parity-created entry).
+                entry.sized_by_data = true;
                 entry.received == entry.frag_count as usize
             }
         };
@@ -586,6 +620,9 @@ impl Reassembler {
     /// XOR recovery: for each group with a stored parity packet and exactly
     /// one missing data fragment, reconstruct it (parity XOR all present).
     fn try_recover(&mut self, frame_id: u32) -> Option<CompletedFrame> {
+        if !self.partials.get(&frame_id)?.sized_by_data {
+            return None;
+        }
         let group_starts: Vec<u16> = self
             .partials
             .get(&frame_id)
@@ -837,5 +874,73 @@ mod tests {
         assert!(!r.awaiting_keyframe());
         // Late fragment of frame 1 must be ignored now (behind latest_completed).
         assert!(r.push(pkt(1, 1, 2, b"a")).is_none());
+    }
+
+    #[test]
+    fn singleton_parity_cannot_complete_alone() {
+        let mut r = Reassembler::new();
+        let parity_bytes = b"FAKE!";
+        let mut parity_payload = Vec::new();
+        parity_payload.extend_from_slice(&(parity_bytes.len() as u16).to_le_bytes());
+        parity_payload.extend_from_slice(parity_bytes);
+        let parity_pkt = VideoPacket {
+            frame_id: 1,
+            timestamp_ms: 42,
+            frag_idx: 0,
+            frag_count: 1,
+            width: 640,
+            height: 360,
+            keyframe: true,
+            fec_parity: true,
+            session_id: 0,
+            payload: parity_payload,
+        };
+        assert!(
+            r.push(parity_pkt).is_none(),
+            "parity-only singleton must not complete"
+        );
+        let data_pkt = VideoPacket {
+            frame_id: 1,
+            timestamp_ms: 42,
+            frag_idx: 0,
+            frag_count: 1,
+            width: 640,
+            height: 360,
+            keyframe: true,
+            fec_parity: false,
+            session_id: 0,
+            payload: b"HELLO".to_vec(),
+        };
+        let done = r
+            .push(data_pkt)
+            .expect("data packet must complete the frame");
+        assert_eq!(done.data, b"HELLO".to_vec());
+    }
+
+    #[test]
+    fn parity_cap() {
+        let mut r = Reassembler::new();
+        let cap = MAX_FRAGS_PER_FRAME / FEC_GROUP_SIZE + 1;
+        for i in 0..1000u16 {
+            let start = i * FEC_GROUP_SIZE as u16;
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&4u16.to_le_bytes());
+            payload.extend_from_slice(b"xxxx");
+            let pkt = VideoPacket {
+                frame_id: 1,
+                timestamp_ms: 42,
+                frag_idx: start,
+                frag_count: FEC_GROUP_SIZE as u16,
+                width: 640,
+                height: 360,
+                keyframe: true,
+                fec_parity: true,
+                session_id: 0,
+                payload,
+            };
+            assert!(r.push(pkt).is_none());
+        }
+        let partial = r.partials.get(&1).expect("partial must exist");
+        assert!(partial.parity.len() <= cap);
     }
 }

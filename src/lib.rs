@@ -1,26 +1,23 @@
 //! ParsRust — open-source Parsec alternative in Rust (remote desktop streaming).
 //!
-//! Module map (see README.md "Projektstruktur"):
-//! - `protocol`   wire format: TCP control (JSON lines) + UDP video packets, reassembly
-//! - `capture`    screen capture (xcap) + synthetic test pattern, always even dimensions
-//! - `codec`      H.264 encode/decode (openh264), encoder rebuilt on resolution change
-//! - `host`       host mode: PIN handshake, operator approval, capture->UDP pump
-//! - `input_host` applies remote input on the host via enigo (mouse/keyboard/wheel)
-//! - `client`     client mode: handshake, UDP receive/decode thread, headless mode
-//! - `display`    winit window + softbuffer, right-hand interactive todo sidebar
-//! - `minifont`   tiny 3x5 bitmap font for the sidebar (no font-file dependency)
-//! - `todo`       interactive todo list store + terminal UI (shared with the sidebar)
-//! - `selftest`   codec + fragmentation + UDP-loopback self test
+//! Folder structure (see README.md "Projektstruktur"):
+//! - `net`   wire protocol (TCP control + UDP video/audio packets, FEC
+//!   reassembly) and mDNS discovery
+//! - `media` capture sources (scrap/xcap/test pattern), H.264 codecs
+//!   (openh264 software + NVENC), audio (WASAPI/Opus/tone), cursor sampling
+//! - `app`   host/client modes, host input injection, todo store, selftest
+//! - `ui`    client window (video + interactive todo sidebar) and bitmap font
+//!
+//! Crate-root re-exports below keep the historic flat paths
+//! (`crate::protocol`, `parsrust::codec`, ...) working alongside the
+//! grouped paths (`crate::net::protocol`, `crate::media::codec`, ...).
 
-pub mod audio;
-pub mod capture;
-pub mod client;
-pub mod codec;
-pub mod discovery;
-pub mod display;
-pub mod host;
-pub mod input_host;
-pub mod minifont;
-pub mod protocol;
-pub mod selftest;
-pub mod todo;
+pub mod app;
+pub mod media;
+pub mod net;
+pub mod ui;
+
+pub use app::{client, host, input_host, selftest, todo};
+pub use media::{audio, capture, codec, cursor};
+pub use net::{discovery, protocol};
+pub use ui::{display, minifont};

@@ -171,6 +171,7 @@ impl VideoEncoder {
             match build_nvenc(w, h, self.bitrate_bps, self.fps) {
                 Ok(enc) => {
                     self.backend = Some(Backend::Nvenc { enc, nv12: Vec::new() });
+                    self.pending_force = true;
                     return Ok(());
                 }
                 Err(e) => {
@@ -189,6 +190,7 @@ impl VideoEncoder {
             enc: build_encoder(self.bitrate_bps, self.fps)?,
             yuv: None,
         });
+        self.pending_force = true;
         Ok(())
     }
 
@@ -207,7 +209,6 @@ impl VideoEncoder {
         }
         let periodic = self.fps > 0 && self.frame_no % (2 * self.fps as u64).max(1) == 0;
         let force = self.pending_force || periodic;
-        self.pending_force = false;
 
         let result = match self.backend.as_mut().expect("backend initialized") {
             Backend::Software { enc, yuv } => {
@@ -245,7 +246,12 @@ impl VideoEncoder {
                 }
             }
         };
-        self.frame_no += 1;
+        if let Ok((bytes, _)) = &result {
+            if !bytes.is_empty() {
+                self.pending_force = false;
+                self.frame_no += 1;
+            }
+        }
         result
     }
 
@@ -268,7 +274,10 @@ impl VideoEncoder {
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(Backend::Nvenc { enc, .. }) = &mut self.backend {
-            enc.reconfigure(rusty_nvenc::RateControl::cbr(bps))
+            let fps = self.fps.max(1);
+            let mut br = rusty_nvenc::Bitrate::new(bps);
+            br.vbv_buffer_size = br.one_frame_vbv((fps, 1));
+            enc.reconfigure(rusty_nvenc::RateControl::Cbr(br))
                 .context("NVENC reconfigure")?;
             self.bitrate_bps = bps;
             return Ok(());

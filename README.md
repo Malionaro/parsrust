@@ -49,7 +49,9 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
 - **Eingaben**: Absolute Maus (normalisiert 0..1, auflösungsunabhängig),
   Maus-Buttons, Wheel, **relative Maus für FPS** (ScrollLock toggelt rohe
 Pixel-Deltas ohne Clamping/zentrierte Warp-Störung, Esc beendet den Modus),
-komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
+**Cursor-Sync**: der Client zeigt Form/Sichtbarkeit des Host-Cursors
+(Custom-Bitmap per Win32-Sampling, nur bei Änderung übertragen; Sidebar
+behält den lokalen Zeiger), komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
   Pfeile, Modifier …) — auf dem Host per [enigo](https://crates.io/crates/enigo)
   (SendInput) injiziert. Release-All bei Fokusverlust/Trennnung (keine
   hängenden Tasten).
@@ -140,17 +142,28 @@ ParsRust/
 ├── README.md / TODO.md / LICENSE (MIT)
 ├── src/
 │   ├── main.rs            # CLI (clap): host | client | todo | selftest
-│   ├── lib.rs             # Modulkarte
-│   ├── protocol.rs        # Wire-Protokoll: TCP-JSON-Lines + UDP-Header, Reassembler
-│   ├── capture.rs         # scrap-DXGI (changed-only) + xcap-Polling + Testmuster
-│   ├── codec.rs           # H.264 encode/decode (openh264), Rebuild bei Resize
-│   ├── host.rs            # Host: PIN, Operator-Prompt, Capture->Encode->UDP-Thread
-│   ├── input_host.rs      # Remote-Input per enigo anwenden (Release-All-sicher)
-│   ├── client.rs          # Client: Handshake, UDP-Decode-Thread, Headless-Modus
-│   ├── display.rs         # winit-Fenster + softbuffer, rechte Todo-Sidebar
-│   ├── minifont.rs        # 3x5-Bitmap-Font für die Sidebar (keine Font-Datei nötig)
-│   ├── todo.rs            # Todo-Store (JSON) + Terminal-UI, geteilt mit der Sidebar
-│   └── selftest.rs        # Codec + Fragmentierung + UDP-Loopback-Test
+│   ├── lib.rs             # Modulkarte + Crate-Root-Re-Exports (crate::protocol etc.)
+│   ├── net/               # Netzwerk-Schicht
+│   │   ├── mod.rs
+│   │   ├── protocol.rs    # Wire-Protokoll: TCP-JSON-Lines + UDP-Header, FEC-Reassembler
+│   │   └── discovery.rs   # mDNS-Announcement + --discover-Browse
+│   ├── media/             # Medien-Pipeline
+│   │   ├── mod.rs
+│   │   ├── capture.rs     # scrap-DXGI (changed-only) + xcap-Polling + Testmuster
+│   │   ├── codec.rs       # H.264: openh264-Software + NVENC-GPU, Rebuild bei Resize
+│   │   ├── audio.rs       # WASAPI-Loopback/Ton, Opus, Wiedergabe
+│   │   └── cursor.rs      # Win32-Cursor-Sampling (GetCursorInfo/DrawIconEx)
+│   ├── app/               # Anwendungs-Modi
+│   │   ├── mod.rs
+│   │   ├── host.rs        # Host: PIN-Gate, Operator-Prompt, Capture->Encode->UDP
+│   │   ├── client.rs      # Client: Handshake, UDP-Decode-Thread, Headless-Modus
+│   │   ├── input_host.rs  # Remote-Input per enigo anwenden (Release-All-sicher)
+│   │   ├── todo.rs        # Todo-Store (JSON) + Terminal-UI, geteilt mit der Sidebar
+│   │   └── selftest.rs    # Codec + Fragmentierung + UDP-Loopback-Test
+│   └── ui/                # Oberfläche
+│       ├── mod.rs
+│       ├── display.rs     # winit-Fenster + softbuffer, rechte Todo-Sidebar, Cursor
+│       └── minifont.rs    # 3x5-Bitmap-Font für die Sidebar (keine Font-Datei nötig)
 ├── tests/
 │   └── regression.rs      # Ein Test pro gefundenem Fehler (siehe Kopfkommentar)
 ├── scripts/

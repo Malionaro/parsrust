@@ -148,6 +148,11 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                         stats2.host_fps.store(fps.to_bits() as u64, Ordering::Relaxed);
                         stats2.host_frames_sent.store(frames_sent, Ordering::Relaxed);
                     }
+                    Ok(Some(ControlMsg::Cursor { visible, shape })) => {
+                        if let Some(p) = &proxy2 {
+                            let _ = p.send_event(UserEvent::Cursor { visible, shape });
+                        }
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break, // clean EOF
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -202,6 +207,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         std::thread::spawn(move || {
             let mut loss_state: u32 = 0x1234_5678;
             let mut last_feedback_at = Instant::now();
+            let mut foreign_logged = false;
             let mut reassembler = Reassembler::with_session(session_id);
             let mut audio_dec: Option<crate::audio::OpusAudioDecoder> = None;
             let mut last_video_ts: Option<u64> = None;
@@ -228,6 +234,14 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                         stats2.packets_received.fetch_add(1, Ordering::Relaxed);
                         if peer.ip() != expected_ip {
                             stats2.foreign_drops.fetch_add(1, Ordering::Relaxed);
+                            if !foreign_logged {
+                                foreign_logged = true;
+                                eprintln!(
+                                    "Client: UDP-Pakete von fremder Quelle {} ignoriert (Quellbindung auf {})",
+                                    peer.ip(),
+                                    expected_ip
+                                );
+                            }
                             continue;
                         }
                         let magic = if n >= 4 {

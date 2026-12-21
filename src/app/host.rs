@@ -57,7 +57,13 @@ impl PinState {
     /// the lock even the correct PIN is refused, time-based (not attempt
     /// based), which throttles online guessing far better than rotation.
     /// After expiry a fresh PIN is generated (printed on the host console).
-    fn check(&mut self, attempt: &str, now: Instant, lockout: Duration) -> PinGate {
+    fn check(
+        &mut self,
+        attempt: &str,
+        now: Instant,
+        lockout: Duration,
+        peer: &str,
+    ) -> PinGate {
         if let Some(until) = self.locked_until {
             if now < until {
                 return PinGate::Locked(until.duration_since(now).as_secs().max(1));
@@ -65,7 +71,7 @@ impl PinState {
             self.locked_until = None;
             self.pin = generate_pin_value();
             self.wrong_attempts = 0;
-            eprintln!("PIN-Sperre abgelaufen, neue PIN: {}", self.pin);
+            eprintln!("PIN-Sperre abgelaufen (Versuch von {peer}), neue PIN: {}", self.pin);
             return PinGate::Wrong;
         }
         if constant_time_eq(attempt, &self.pin) {
@@ -80,7 +86,7 @@ impl PinState {
                 eprintln!("5 Fehlversuche: neue PIN: {}", self.pin);
             } else {
                 self.locked_until = Some(now + lockout);
-                eprintln!("5 Fehlversuche: PIN {}s gesperrt", lockout.as_secs());
+                eprintln!("PIN locked by {peer} for {}s", lockout.as_secs());
             }
         }
         PinGate::Wrong
@@ -362,6 +368,7 @@ fn handle_session(
             &pin,
             Instant::now(),
             Duration::from_secs(cfg.pin_lockout_secs as u64),
+            &peer.to_string(),
         )
     };
     match gate {
@@ -409,6 +416,19 @@ fn handle_session(
     let capture_backend = cfg.capture.clone();
     let encoder_pref = cfg.encoder.clone();
 
+    // Parse encoder mode BEFORE spawning the send thread so a bad
+    // --encoder value is rejected to the client before Welcome (no thread yet).
+    let encoder_mode = match crate::codec::EncoderMode::parse(&encoder_pref) {
+        Ok(m) => m,
+        Err(e) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = write_msg(&mut writer.lock().unwrap(), &ControlMsg::Reject {
+                message: format!("Encoder: {e:#}"),
+            });
+            anyhow::bail!("Encoder: {e:#}");
+        }
+    };
+
     // The capture source is created INSIDE the send thread: xcap::Monitor is
     // !Send and must never cross a thread boundary. Dims/start go over channels
     // so Welcome is sent before the first video packet.
@@ -435,23 +455,30 @@ fn handle_session(
                     return;
                 }
             };
+            let mut encoder =
+                match VideoEncoder::with_mode_and_dims(encoder_mode, bitrate, fps, enc_w, enc_h) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        eprintln!("Encoder-Init fehlgeschlagen: {e:#}");
+                        let _ = dims_tx.send(Err(format!("Encoder: {e:#}")));
+                        stop2.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                };
+            println!("Encoder: {}", encoder.backend_name());
             if dims_tx.send(Ok((enc_w, enc_h, _iw, _ih))).is_err() {
                 return;
             }
-            if start_rx.recv().is_err() {
-                return;
-            }
-            let mut encoder = match crate::codec::EncoderMode::parse(&encoder_pref)
-                .and_then(|m| VideoEncoder::with_mode_and_dims(m, bitrate, fps, enc_w, enc_h))
-            {
-                Ok(e) => e,
-                Err(e) => {
-                    eprintln!("Encoder-Init fehlgeschlagen: {e:#}");
-                    stop2.store(true, Ordering::SeqCst);
+            loop {
+                if stop2.load(Ordering::SeqCst) {
                     return;
                 }
-            };
-            println!("Encoder: {}", encoder.backend_name());
+                match start_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
             let mut frame_id: u32 = 0;
             let session_start = Instant::now();
             let mut next_tick = Instant::now();
@@ -534,7 +561,13 @@ fn handle_session(
     // Dims from the send thread -> Welcome -> start signal.
     let (width, height, input_w, input_h) = match dims_rx.recv() {
         Ok(Ok(d)) => d,
-        Ok(Err(e)) => anyhow::bail!("Capture-Quelle nicht verfuegbar: {e}"),
+        Ok(Err(e)) => {
+            let _ = write_msg(&mut writer.lock().unwrap(), &ControlMsg::Reject {
+                message: e.clone(),
+            });
+            stop.store(true, Ordering::SeqCst);
+            anyhow::bail!("{e}");
+        }
         Err(_) => anyhow::bail!("Send-Thread beendet vor Sitzungsstart"),
     };
     let negotiated_audio = cfg.audio && client_audio;
@@ -617,6 +650,34 @@ fn handle_session(
         None
     };
 
+    // Cursor thread (Issue #9): poll OS cursor ~20 Hz, send only on change.
+    #[cfg(windows)]
+    let cursor_handle = {
+        let stop_c = stop.clone();
+        let writer_c = writer.clone();
+        Some(std::thread::spawn(move || {
+            let mut last: Option<(bool, crate::protocol::CursorShape)> = None;
+            while !stop_c.load(Ordering::SeqCst) {
+                if let Some(sample) = crate::cursor::sample_cursor() {
+                    let key = (sample.visible, sample.shape.clone());
+                    if last.as_ref() != Some(&key) {
+                        last = Some(key);
+                        let msg = ControlMsg::Cursor {
+                            visible: sample.visible,
+                            shape: sample.shape,
+                        };
+                        if let Ok(mut w) = writer_c.lock() {
+                            let _ = write_msg(&mut w, &msg);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }))
+    };
+    #[cfg(not(windows))]
+    let cursor_handle: Option<std::thread::JoinHandle<()>> = None;
+
     // Input thread (this thread): TCP reader -> enigo.
     let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
     let initial_bps = (cfg.bitrate_mbps * 1_000_000).max(100_000);
@@ -631,7 +692,10 @@ fn handle_session(
                     }
                 }
                 ControlMsg::RequestKeyframe => force_key.store(true, Ordering::SeqCst),
-                ControlMsg::Reject { .. } | ControlMsg::Welcome { .. } | ControlMsg::Hello { .. } => {}
+                ControlMsg::Reject { .. }
+                | ControlMsg::Welcome { .. }
+                | ControlMsg::Hello { .. }
+                | ControlMsg::Cursor { .. } => {}
                 ControlMsg::Feedback {
                     frames_completed,
                     frames_dropped,
@@ -680,6 +744,9 @@ fn handle_session(
     stop.store(true, Ordering::SeqCst);
     let _ = send_handle.join();
     if let Some(h) = audio_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = cursor_handle {
         let _ = h.join();
     }
     println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete).",
@@ -820,24 +887,24 @@ mod tests {
             locked_until: None,
         };
         for _ in 0..4 {
-            assert!(matches!(s.check("000000", t0, lockout), PinGate::Wrong));
+            assert!(matches!(s.check("000000", t0, lockout, "127.0.0.1:1"), PinGate::Wrong));
         }
         // 5th wrong: locks now.
-        assert!(matches!(s.check("000000", t0, lockout), PinGate::Wrong));
+        assert!(matches!(s.check("000000", t0, lockout, "127.0.0.1:1"), PinGate::Wrong));
         assert!(s.locked_until.is_some());
         // Correct PIN during lock is still refused (time-based throttle).
-        match s.check("123456", t0 + D::from_secs(10), lockout) {
+        match s.check("123456", t0 + D::from_secs(10), lockout, "127.0.0.1:1") {
             PinGate::Locked(secs) => assert!((45..=60).contains(&secs), "{secs}"),
             _ => panic!("expected Locked during lockout"),
         }
         // After expiry the PIN has rotated: old PIN is just wrong...
-        assert!(matches!(s.check("123456", t0 + D::from_secs(61), lockout), PinGate::Wrong));
+        assert!(matches!(s.check("123456", t0 + D::from_secs(61), lockout, "127.0.0.1:1"), PinGate::Wrong));
         assert!(s.locked_until.is_none());
         let rotated = s.pin.clone();
         assert_ne!(rotated, "123456");
         assert_eq!(rotated.len(), 6);
         // ...and the rotated PIN works.
-        assert!(matches!(s.check(&rotated, t0 + D::from_secs(62), lockout), PinGate::Accepted));
+        assert!(matches!(s.check(&rotated, t0 + D::from_secs(62), lockout, "127.0.0.1:1"), PinGate::Accepted));
     }
 
     #[test]
@@ -849,7 +916,7 @@ mod tests {
             locked_until: None,
         };
         for _ in 0..5 {
-            assert!(matches!(s.check("000000", t0, D::from_secs(0)), PinGate::Wrong));
+            assert!(matches!(s.check("000000", t0, D::from_secs(0), "127.0.0.1:1"), PinGate::Wrong));
         }
         assert!(s.locked_until.is_none());
         assert_ne!(s.pin, "123456");

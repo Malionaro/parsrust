@@ -1,0 +1,4 @@
+//! Network layer: wire protocol + service discovery.
+
+pub mod protocol;
+pub mod discovery;

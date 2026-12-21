@@ -85,7 +85,10 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
 (Buttons ohne Koordinaten/Warp),
 `mouse_wheel{dx,dy}` (winit: dy>0 = hoch; enigo scrollt positiv = runter →
 Vorzeichen wird invertiert), `key{key,pressed}` (physische Position,
-US-Layout), `mouse_leave`, `release_all`. Der Host trackt gedrückte
+US-Layout), `mouse_leave`, `release_all`. Host→Client kommt zusätzlich `cursor{visible,shape}`
+(Custom-RGBA als Base64 mit FNV-ID oder Icon-Name; der Host-Sampler pollt
+`GetCursorInfo`/`DrawIconEx` alle 50 ms und sendet nur bei Änderung — DXGI
+liefert selbst keinen Cursor). Der Host trackt gedrückte
 Tasten/Buttons und released alles bei `release_all`, `mouse_leave`
 (nur Buttons) und TCP-Ende — keine hängenden Tasten.
 

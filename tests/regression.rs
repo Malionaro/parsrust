@@ -506,6 +506,37 @@ fn relative_mouse_events_wire_shape() {
     ));
 }
 
+// --- Issue #9 wire shape: cursor updates (custom bitmap + icon fallback)
+//     roundtrip through ControlMsg JSON. ---
+#[test]
+fn cursor_message_wire_shape() {
+    use parsrust::protocol::CursorShape;
+    let msg = ControlMsg::Cursor {
+        visible: true,
+        shape: CursorShape::Custom {
+            id: 42,
+            w: 2,
+            h: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba_b64: "AAAA/wAAAP8AAAAA".to_string(),
+        },
+    };
+    let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+    assert!(line.contains("\"type\":\"cursor\""), "{line}");
+    let mut r = MsgReader::new(Cursor::new(line.into_bytes()));
+    match r.read_msg() {
+        Some(ControlMsg::Cursor { visible: true, shape: CursorShape::Custom { id: 42, w: 2, .. } }) => {}
+        other => panic!("unexpected roundtrip: {other:?}"),
+    }
+    let hidden = ControlMsg::Cursor {
+        visible: false,
+        shape: CursorShape::Icon { icon: "default".to_string() },
+    };
+    let s = serde_json::to_string(&hidden).unwrap();
+    assert!(s.contains("\"visible\":false"), "{s}");
+}
+
 // --- Error: IDR detection used the wrong NAL type/base. ---
 #[test]
 fn nal_idr_detection_cases() {

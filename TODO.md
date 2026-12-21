@@ -23,7 +23,7 @@
 - [x] Hardware-Encoding NVENC (rusty_nvenc, P3/ULL/VBV=1Frame, --encoder auto|nvenc|openh264 mit Fallback)
 - [x] PIN-Härtung Minimalpaket: 60s-Sperre nach 5 Fehlversuchen (--pin-lockout-secs) + Client-UDP-Quellbindung auf Handshake-IP
 - [ ] Gamepad-Durchleitung (ViGEm)
-- [ ] Cursor-Form/Metadaten synchronisieren (DXGI liefert keinen Cursor)
+- [x] Cursor-Form/Metadaten synchronisieren (Win32-Sampling alle 50 ms, Custom-Bitmap nur bei Änderung, Client-Cache + Sidebar-Override)
 - [ ] Verschlüsselte Verbindung (TLS/Noise, Protokoll v2)
 - [x] Auto-Erkennung im LAN (mDNS): Host-Announcement (_parsrust._tcp, keine Secrets im TXT) + client --discover, nach Instanz gruppiert
 - [ ] Multi-Monitor-Auswahl + Fenster-/Auflösungswechsel zur Laufzeit
