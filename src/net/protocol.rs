@@ -8,6 +8,13 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 47990;
 pub const VIDEO_MAGIC: u32 = 0x5053_5231; // "PSR1"
+/// Protocol v2 (Noise-encrypted UDP, Phase 2): 40-byte header (v1 fields +
+/// u64 transport seq at 32..40), payload is AEAD ciphertext (AAD = header).
+pub const VIDEO_MAGIC2: u32 = 0x5053_5232; // "PSR2"
+pub const AUDIO_MAGIC2: u32 = 0x5053_4132; // "PSA2"
+pub const V2_HEADER_LEN: usize = 40;
+/// Plaintext chunk size for v2 video (40 header + 1176 plain + 16 tag = 1232 B datagram, same as v1 max).
+pub const V2_PLAIN_CHUNK: usize = 1176;
 pub const HEADER_LEN: usize = 32;
 pub const MAX_PAYLOAD: usize = 1200;
 /// Hard caps against hostile/buggy senders (Advisor P0): never allocate unboundedly.
@@ -35,6 +42,10 @@ pub enum ControlMsg {
         bitrate_mbps: u32,
         /// Client wants audio (Opus, 48 kHz stereo, 20 ms frames).
         audio: bool,
+        /// Protocol version (1 = cleartext JSON, 2 = Noise-IK encrypted).
+        /// Default 1 keeps old peers parseable.
+        #[serde(default = "default_version")]
+        version: u32,
     },
     Welcome {
         session: String,
@@ -45,6 +56,8 @@ pub enum ControlMsg {
         fps: u32,
         /// Host will stream audio on the same UDP socket (magic "PSA1").
         audio: bool,
+        #[serde(default = "default_version")]
+        version: u32,
     },
     Reject {
         message: String,
@@ -150,7 +163,13 @@ pub enum InputEvent {
     },
 }
 
-pub fn write_msg(w: &mut TcpStream, msg: &ControlMsg) -> std::io::Result<()> {
+fn default_version() -> u32 {
+    1
+}
+
+/// Write one control message as a JSON line over any byte stream
+/// (plain TcpStream or Noise-secure ControlStream).
+pub fn write_msg<W: Write>(w: &mut W, msg: &ControlMsg) -> std::io::Result<()> {
     let mut line = serde_json::to_string(msg).expect("control msg serializes");
     line.push('\n');
     w.write_all(line.as_bytes())?;
@@ -273,6 +292,79 @@ impl VideoPacket {
             payload: bytes[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
         })
     }
+
+    /// Protocol v2: 40-byte header (v1 layout + u64 seq at 32..40), payload
+    /// AEAD-encrypted with the header as AAD. `seq` must be unique per
+    /// direction/key (shared counter with TCP frames — see crypto.rs).
+    pub fn encode_v2(
+        &self,
+        seq: u64,
+        state: &snow::StatelessTransportState,
+    ) -> Option<Vec<u8>> {
+        let mut header = Vec::with_capacity(V2_HEADER_LEN);
+        header.extend_from_slice(&VIDEO_MAGIC2.to_le_bytes());
+        header.extend_from_slice(&self.frame_id.to_le_bytes());
+        header.extend_from_slice(&self.timestamp_ms.to_le_bytes());
+        header.extend_from_slice(&self.frag_idx.to_le_bytes());
+        header.extend_from_slice(&self.frag_count.to_le_bytes());
+        header.extend_from_slice(&(self.width as u16).to_le_bytes());
+        header.extend_from_slice(&(self.height as u16).to_le_bytes());
+        header.push((self.keyframe as u8) | ((self.fec_parity as u8) << 1));
+        header.push(0);
+        header.extend_from_slice(&((self.payload.len() + 16) as u16).to_le_bytes());
+        header.extend_from_slice(&self.session_id.to_le_bytes());
+        header.extend_from_slice(&seq.to_le_bytes());
+        debug_assert_eq!(header.len(), V2_HEADER_LEN);
+        let ct = crate::net::crypto::encrypt_frame(state, seq, &header, &self.payload).ok()?;
+        header.extend_from_slice(&ct);
+        Some(header)
+    }
+
+    /// Inverse of `encode_v2`: decrypts (AAD = 40-byte header), then applies
+    /// the replay window. Any failure (tamper, replay, wrong key) → None.
+    pub fn decode_v2(
+        bytes: &[u8],
+        state: &snow::StatelessTransportState,
+        window: &mut crate::net::crypto::ReplayWindow,
+    ) -> Option<VideoPacket> {
+        if bytes.len() < V2_HEADER_LEN {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != VIDEO_MAGIC2 {
+            return None;
+        }
+        let ct_len = u16::from_le_bytes(bytes[26..28].try_into().ok()?) as usize;
+        if ct_len < 16 || V2_HEADER_LEN + ct_len > bytes.len() {
+            return None;
+        }
+        let seq = u64::from_le_bytes(bytes[32..40].try_into().ok()?);
+        let plain = crate::net::crypto::decrypt_frame(
+            state,
+            seq,
+            &bytes[..V2_HEADER_LEN],
+            &bytes[V2_HEADER_LEN..V2_HEADER_LEN + ct_len],
+        )
+        .ok()?;
+        if !window.accept(seq) {
+            return None;
+        }
+        let frag_count = u16::from_le_bytes(bytes[18..20].try_into().ok()?);
+        if frag_count == 0 || frag_count as usize > MAX_FRAGS_PER_FRAME {
+            return None;
+        }
+        Some(VideoPacket {
+            frame_id: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            timestamp_ms: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            frag_idx: u16::from_le_bytes(bytes[16..18].try_into().ok()?),
+            frag_count,
+            width: u16::from_le_bytes(bytes[20..22].try_into().ok()?),
+            height: u16::from_le_bytes(bytes[22..24].try_into().ok()?),
+            keyframe: bytes[24] & FLAG_KEYFRAME != 0,
+            fec_parity: bytes[24] & FLAG_FEC_PARITY != 0,
+            session_id: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
+            payload: plain,
+        })
+    }
 }
 
 /// Split one encoded frame into wire packets (each <= HEADER_LEN + MAX_PAYLOAD bytes).
@@ -285,14 +377,42 @@ pub fn fragment(
     keyframe: bool,
     data: &[u8],
 ) -> Vec<Vec<u8>> {
+    fragment_packets(
+        session_id,
+        frame_id,
+        timestamp_ms,
+        width,
+        height,
+        keyframe,
+        data,
+        MAX_PAYLOAD,
+    )
+    .into_iter()
+    .map(|p| p.encode())
+    .collect()
+}
+
+/// Plaintext packets of one frame (caller encodes v1 via `encode()` or
+/// v2 via `encode_v2()`); `chunk_size` is MAX_PAYLOAD (v1) or
+/// V2_PLAIN_CHUNK (v2). FEC parity is computed over plaintext chunks.
+pub fn fragment_packets(
+    session_id: u32,
+    frame_id: u32,
+    timestamp_ms: u64,
+    width: u32,
+    height: u32,
+    keyframe: bool,
+    data: &[u8],
+    chunk_size: usize,
+) -> Vec<VideoPacket> {
     if data.len() > MAX_FRAME_BYTES {
         // Caller guards this; never emit a frame the receiver would reject anyway.
         eprintln!("fragment: frame too large ({} bytes), dropped", data.len());
         return Vec::new();
     }
-    let chunks: Vec<&[u8]> = data.chunks(MAX_PAYLOAD).collect();
+    let chunks: Vec<&[u8]> = data.chunks(chunk_size).collect();
     let count = chunks.len().max(1) as u16;
-    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut out: Vec<VideoPacket> = Vec::new();
     for (gi, group) in chunks.chunks(FEC_GROUP_SIZE).enumerate() {
         for (i, c) in group.iter().enumerate() {
             out.push(
@@ -307,8 +427,7 @@ pub fn fragment(
                     fec_parity: false,
                     session_id,
                     payload: c.to_vec(),
-                }
-                .encode(),
+                },
             );
         }
         // XOR parity for this group (skipped for singletons: header + copy
@@ -336,8 +455,7 @@ pub fn fragment(
                     fec_parity: true,
                     session_id,
                     payload,
-                }
-                .encode(),
+                },
             );
         }
     }
@@ -427,6 +545,69 @@ impl AudioPacket {
             channels,
             session_id: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
             payload: bytes[AUDIO_HEADER_LEN..AUDIO_HEADER_LEN + payload_len].to_vec(),
+        })
+    }
+
+    /// Protocol v2 audio: 40-byte header (v1 audio layout + u64 transport
+    /// seq at 32..40), AEAD payload with header as AAD.
+    pub fn encode_v2(
+        &self,
+        seq: u64,
+        state: &snow::StatelessTransportState,
+    ) -> Option<Vec<u8>> {
+        let mut header = Vec::with_capacity(V2_HEADER_LEN);
+        header.extend_from_slice(&AUDIO_MAGIC2.to_le_bytes());
+        header.extend_from_slice(&self.seq.to_le_bytes());
+        header.extend_from_slice(&self.timestamp_ms.to_le_bytes());
+        header.extend_from_slice(&self.sample_rate.to_le_bytes());
+        header.extend_from_slice(&self.samples_per_channel.to_le_bytes());
+        header.push(self.channels);
+        header.push(0);
+        header.extend_from_slice(&((self.payload.len() + 16) as u16).to_le_bytes());
+        header.extend_from_slice(&[0u8; 2]);
+        header.extend_from_slice(&self.session_id.to_le_bytes());
+        header.extend_from_slice(&seq.to_le_bytes());
+        debug_assert_eq!(header.len(), V2_HEADER_LEN);
+        let ct = crate::net::crypto::encrypt_frame(state, seq, &header, &self.payload).ok()?;
+        header.extend_from_slice(&ct);
+        Some(header)
+    }
+
+    pub fn decode_v2(
+        bytes: &[u8],
+        state: &snow::StatelessTransportState,
+        window: &mut crate::net::crypto::ReplayWindow,
+    ) -> Option<AudioPacket> {
+        if bytes.len() < V2_HEADER_LEN {
+            return None;
+        }
+        if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != AUDIO_MAGIC2 {
+            return None;
+        }
+        let ct_len = u16::from_le_bytes(bytes[24..26].try_into().ok()?) as usize;
+        let channels = bytes[22];
+        if ct_len < 16 || V2_HEADER_LEN + ct_len > bytes.len() || !(channels == 1 || channels == 2) {
+            return None;
+        }
+        let seq = u64::from_le_bytes(bytes[32..40].try_into().ok()?);
+        let plain = crate::net::crypto::decrypt_frame(
+            state,
+            seq,
+            &bytes[..V2_HEADER_LEN],
+            &bytes[V2_HEADER_LEN..V2_HEADER_LEN + ct_len],
+        )
+        .ok()?;
+        if !window.accept(seq) {
+            return None;
+        }
+        Some(AudioPacket {
+            seq: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            timestamp_ms: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            sample_rate: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+            samples_per_channel: u16::from_le_bytes(bytes[20..22].try_into().ok()?),
+            channels,
+            session_id: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
+            payload: plain,
         })
     }
 }
@@ -848,6 +1029,42 @@ mod tests {
             }
         }
         assert_eq!(done.expect("frame completes after resize").data, data);
+    }
+
+    #[test]
+    fn v2_video_roundtrip_replay_and_tamper() {
+        use crate::net::crypto::{
+            generate_host_keypair, initiator_finish, initiator_handshake, responder_finish,
+            responder_handshake, ReplayWindow,
+        };
+        let (privk, pubk) = generate_host_keypair().unwrap();
+        let (chs, msg1) = initiator_handshake(&pubk).unwrap();
+        let (shs, msg2) = responder_handshake(&privk, &msg1).unwrap();
+        let client_state = initiator_finish(chs, &msg2).unwrap();
+        let server_state = responder_finish(shs).unwrap();
+
+        let pkt = pkt(1, 0, 1, b"hello-v2");
+        let wire = pkt.encode_v2(7, &client_state).expect("encrypt v2");
+        assert_eq!(wire.len(), V2_HEADER_LEN + pkt.payload.len() + 16);
+
+        let mut win = ReplayWindow::new();
+        let back = VideoPacket::decode_v2(&wire, &server_state, &mut win).expect("decode v2");
+        assert_eq!(back, pkt);
+        // Replay of the identical datagram is rejected by the window.
+        assert!(VideoPacket::decode_v2(&wire, &server_state, &mut win).is_none());
+
+        // Tampered ciphertext fails the AEAD check (fresh window).
+        let mut bad = wire.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        let mut win2 = ReplayWindow::new();
+        assert!(VideoPacket::decode_v2(&bad, &server_state, &mut win2).is_none());
+
+        // Audio v2 roundtrip on the same connection (next seq).
+        let apkt = AudioPacket::new(3, 999, 77, vec![1, 2, 3, 4, 5]);
+        let awire = apkt.encode_v2(8, &client_state).expect("encrypt audio v2");
+        let aback = AudioPacket::decode_v2(&awire, &server_state, &mut win).expect("decode audio v2");
+        assert_eq!(aback, apkt);
     }
 
     #[test]

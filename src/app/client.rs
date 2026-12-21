@@ -34,6 +34,14 @@ pub struct ClientConfig {
     pub discover: bool,
     /// Native Win32 sidebar (checkboxes/labels) instead of the mini-font sidebar.
     pub native_sidebar: bool,
+    /// Protocol v2: Noise-IK encrypted TCP control (Phase 1: UDP still v1).
+    pub proto_v2: bool,
+    /// Explicit host public key (hex, 64 chars) — pins the host, skips TOFU.
+    pub host_key: Option<String>,
+    /// Expected host fingerprint ("SHA256:AB:..." or bare hex) for TOFU probe.
+    pub expect_fingerprint: Option<String>,
+    /// Accept an unknown host key without prompting (tests only).
+    pub accept_host_key: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -47,6 +55,56 @@ fn resolve_host(host: &str) -> Result<SocketAddr> {
         .context("host address")?
         .next()
         .context("host address resolved to nothing")
+}
+
+/// Resolve the host's Noise public key for a v2 connection:
+/// explicit --host-key > known_hosts[label] > TOFU probe (prompt/expect/accept).
+fn resolve_host_key(label: &str, addr: SocketAddr, cfg: &ClientConfig) -> Result<Vec<u8>> {
+    use crate::net::crypto as crypto;
+    if let Some(hex) = &cfg.host_key {
+        let key = crypto::hex_decode(hex.trim())
+            .context("--host-key ist kein gültiges Hex")?;
+        if key.len() != 32 {
+            bail!("--host-key muss 32 Byte (64 Hex-Zeichen) sein, waren {} Byte", key.len());
+        }
+        return Ok(key);
+    }
+    if let Some(key) = crypto::lookup_host_key(label) {
+        return Ok(key);
+    }
+    // TOFU probe (XX handshake against a throwaway connection).
+    let probed = crypto::probe_host_pubkey(addr, Duration::from_secs(5))?;
+    let fp = crypto::fingerprint_sha256(&probed);
+    println!("Host-Key (TOFU): {fp}");
+    println!("  Host-Key Hex: {}", crypto::hex_encode(&probed));
+    if let Some(expected) = &cfg.expect_fingerprint {
+        let norm = |s: &str| {
+            s.trim()
+                .trim_start_matches("SHA256:")
+                .replace(':', "")
+                .to_ascii_uppercase()
+        };
+        if norm(expected) != norm(&fp) {
+            bail!("Fingerprint-Mismatch: erwartet {expected}, Host liefert {fp}");
+        }
+    } else if cfg.accept_host_key {
+        eprintln!("WARNUNG: Host-Key wird ohne Prüfung akzeptiert (--accept-host-key)");
+    } else if std::io::stdin().is_terminal() {
+        print!("Host-Key {fp} akzeptieren? [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        let a = line.trim().to_ascii_lowercase();
+        if !(a == "y" || a == "yes" || a == "j" || a == "ja") {
+            bail!("Host-Key abgelehnt");
+        }
+    } else {
+        bail!(
+            "Host-Key unbekannt. Fingerprint: {fp} — erneut mit --accept-host-key oder --expect-fingerprint {fp} starten"
+        );
+    }
+    crypto::store_host_key(label, &probed)?;
+    Ok(probed)
 }
 
 fn prompt_pin() -> String {
@@ -108,23 +166,54 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
     let udp_port = udp.local_addr()?.port();
     udp.set_read_timeout(Some(Duration::from_millis(200))).ok();
 
-    let tcp = TcpStream::connect(addr)
-        .with_context(|| format!("connect to {addr}"))?;
-    tcp.set_nodelay(true).ok();
-    tcp.set_read_timeout(Some(Duration::from_secs(40))).ok();
+    // Transport: cleartext (v1) or Noise-IK encrypted (v2: TCP + UDP).
+    // WICHTIG: TOFU-Probe VOR dem Haupt-Connect — sonst blockiert der Host
+    // im Accept-Peek auf der Hauptverbindung, während die Probe wartet
+    // (beobachtet: 5s-Timeout). ONE MsgReader for welcome + reader thread.
+    let connect_tcp = || -> Result<TcpStream> {
+        let tcp = TcpStream::connect(addr).with_context(|| format!("connect to {addr}"))?;
+        tcp.set_nodelay(true).ok();
+        tcp.set_read_timeout(Some(Duration::from_secs(40))).ok();
+        Ok(tcp)
+    };
+    let (writer, mut reader, udp_recv) = if cfg.proto_v2 {
+        let host_key = resolve_host_key(&host_target, addr, &cfg)?;
+        let tcp = connect_tcp()?;
+        let (w_stream, r_stream) =
+            crate::net::crypto::establish_client(tcp, &host_key)?;
+        // UDP phase 2 shares the transport state + replay window (seq space
+        // is shared with TCP frames — see crypto::ReplayWindow).
+        let udp_recv = w_stream.transport_arcs().map(|(st, _seq, win)| (st, win));
+        (
+            Arc::new(Mutex::new(w_stream)),
+            MsgReader::new(r_stream),
+            udp_recv,
+        )
+    } else {
+        let tcp = connect_tcp()?;
+        let w = Arc::new(Mutex::new(crate::net::crypto::ControlStream::plain(
+            tcp.try_clone()?,
+        )));
+        let r = MsgReader::new(crate::net::crypto::ControlStream::plain(
+            tcp.try_clone()?,
+        ));
+        (w, r, None)
+    };
 
-    let writer = Arc::new(Mutex::new(tcp.try_clone()?));
-    // ONE MsgReader for welcome + the reader thread: a second BufReader could
-    // silently swallow bytes the first one buffered.
-    let mut reader = MsgReader::new(tcp.try_clone()?);
-
-    write_msg(&mut writer.lock().unwrap(), &ControlMsg::Hello {
-        pin,
-        udp_port,
-        fps: cfg.fps,
-        bitrate_mbps: cfg.bitrate_mbps,
-        audio: cfg.audio,
-    })?;
+    {
+        let mut g = writer.lock().unwrap();
+        write_msg(
+            &mut *g,
+            &ControlMsg::Hello {
+                pin,
+                udp_port,
+                fps: cfg.fps,
+                bitrate_mbps: cfg.bitrate_mbps,
+                audio: cfg.audio,
+                version: if cfg.proto_v2 { 2 } else { 1 },
+            },
+        )?;
+    }
 
     let (session_id, remote_w, remote_h, host_audio) = match reader.read_msg() {
         Some(ControlMsg::Welcome { session_id, width, height, audio, .. }) => (session_id, width, height, audio),
@@ -132,7 +221,10 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         Some(_) => bail!("Unerwartete Antwort vom Host"),
         None => bail!("Keine Antwort vom Host (Timeout oder Verbindung getrennt)"),
     };
-    tcp.set_read_timeout(None).ok();
+    {
+        let g = writer.lock().unwrap();
+        g.set_read_timeout(None).ok();
+    }
     println!("Verbunden: {remote_w}x{remote_h} (session 0x{session_id:08x})");
 
     let stats = Arc::new(ClientStats::default());
@@ -203,6 +295,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         let writer2 = writer.clone();
         let proxy2 = proxy.clone();
         let queue2 = playback_queue.clone();
+        let udp_recv2 = udp_recv.clone();
         // UDP source pinning (Issue #1): video/audio only from the IP the
         // TCP handshake came from — stray/spoofed LAN packets are dropped.
         let expected_ip = addr.ip();
@@ -254,7 +347,10 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                         };
                         // Dev/test loss injection (video only; audio untouched
                         // so sync measurement stays meaningful).
-                        let sim_drop = if magic == crate::protocol::VIDEO_MAGIC && sim_pct > 0 {
+                        let sim_drop = if (magic == crate::protocol::VIDEO_MAGIC
+                            || magic == crate::protocol::VIDEO_MAGIC2)
+                            && sim_pct > 0
+                        {
                             loss_state = loss_state
                                 .wrapping_mul(1664525)
                                 .wrapping_add(1013904223);
@@ -264,8 +360,20 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                         };
                         if sim_drop {
                             stats2.simulated_drops.fetch_add(1, Ordering::Relaxed);
-                        } else if magic == AUDIO_MAGIC {
-                            if let Some(pkt) = AudioPacket::decode(&buf[..n]) {
+                        } else if magic == AUDIO_MAGIC || magic == crate::protocol::AUDIO_MAGIC2 {
+                            let pkt_opt = if magic == crate::protocol::AUDIO_MAGIC2 {
+                                match &udp_recv2 {
+                                    Some((st, win)) => AudioPacket::decode_v2(
+                                        &buf[..n],
+                                        st,
+                                        &mut win.lock().unwrap(),
+                                    ),
+                                    None => None,
+                                }
+                            } else {
+                                AudioPacket::decode(&buf[..n])
+                            };
+                            if let Some(pkt) = pkt_opt {
                                 if pkt.session_id == session_id {
                                     if audio_dec.is_none() {
                                         audio_dec = crate::audio::OpusAudioDecoder::new().ok();
@@ -314,7 +422,20 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                                     }
                                 }
                             }
-                        } else if let Some(pkt) = VideoPacket::decode(&buf[..n]) {
+                        } else {
+                            let pkt_opt = if magic == crate::protocol::VIDEO_MAGIC2 {
+                                match &udp_recv2 {
+                                    Some((st, win)) => VideoPacket::decode_v2(
+                                        &buf[..n],
+                                        st,
+                                        &mut win.lock().unwrap(),
+                                    ),
+                                    None => None,
+                                }
+                            } else {
+                                VideoPacket::decode(&buf[..n])
+                            };
+                            if let Some(pkt) = pkt_opt {
                             if let Some(done) = reassembler.push(pkt) {
                                 stats2.frames_completed.fetch_add(1, Ordering::Relaxed);
                                 stats2.dropped.store(reassembler.dropped_frames, Ordering::Relaxed);
@@ -333,6 +454,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                                 // decode() == None on a complete frame: damaged chain,
                                 // the keyframe throttle below recovers it.
                             }
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
@@ -350,7 +472,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                     last_kf_at = now;
                     stats2.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut w) = writer2.lock() {
-                        let _ = write_msg(&mut w, &ControlMsg::RequestKeyframe);
+                        let _ = write_msg(&mut *w, &ControlMsg::RequestKeyframe);
                     }
                 }
                 // Quality feedback ~1/s -> host adaptive bitrate controller.
@@ -363,7 +485,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                         decode_errors: stats2.decode_errors.load(Ordering::Relaxed),
                     };
                     if let Ok(mut w) = writer2.lock() {
-                        let _ = write_msg(&mut w, &fb);
+                        let _ = write_msg(&mut *w, &fb);
                     }
                 }
             }
@@ -465,6 +587,9 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
     }
     if cfg.native_sidebar {
         launch_args.push("--native-sidebar".into());
+    }
+    if cfg.proto_v2 {
+        launch_args.push("--proto-v2".into());
     }
     if cfg.simulate_loss_percent > 0 {
         launch_args.push("--simulate-loss".into());

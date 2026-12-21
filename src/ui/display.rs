@@ -217,7 +217,7 @@ struct App {
     surface: Option<softbuffer::Surface<winit::event_loop::OwnedDisplayHandle, Arc<winit::window::Window>>>,
     latest: Arc<Mutex<Option<RawFrame>>>,
     current: Option<RawFrame>,
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<Mutex<crate::net::crypto::ControlStream>>,
     stop: Arc<AtomicBool>,
     stats: Arc<ClientStats>,
     remote_w: u32,
@@ -350,7 +350,7 @@ impl App {
 
     fn send_input(&self, event: InputEvent) {
         if let Ok(mut w) = self.writer.lock() {
-            let _ = write_msg(&mut w, &ControlMsg::Input { event });
+            let _ = write_msg(&mut *w, &ControlMsg::Input { event });
         }
     }
 
@@ -427,7 +427,7 @@ impl App {
         if layout.sidebar_w > 0 {
             let fs = layout.font_scale;
             let x0 = stream_w;
-            fill_rect(&mut buf, bw, bh, x0, 0, layout.sidebar_w, bh, 0x111827);
+            fill_rect(&mut buf, bw, bh, x0, 0, layout.sidebar_w, bh, 0x1E1E1E);
             fill_rect(&mut buf, bw, bh, x0, 0, (fs / 2).max(1), bh, 0x374151);
             // Native sidebar active: only the dark fill + separator above;
             // the real Win32 child controls are drawn on top of this rect.
@@ -915,7 +915,7 @@ pub fn map_keycode(code: winit::keyboard::KeyCode) -> Option<RemoteKey> {
 pub fn run(
     event_loop: winit::event_loop::EventLoop<UserEvent>,
     latest: Arc<Mutex<Option<RawFrame>>>,
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<Mutex<crate::net::crypto::ControlStream>>,
     stop: Arc<AtomicBool>,
     stats: Arc<ClientStats>,
     remote_w: u32,

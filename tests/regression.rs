@@ -270,6 +270,8 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             discovery: false,
             pin_lockout_secs: 60,
             encoder: "openh264".into(),
+            proto_v2: false,
+            allow_cleartext_v1: false,
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -288,7 +290,7 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
     }
     let mut tcp = tcp.expect("host must accept");
     tcp.set_nodelay(true).ok();
-    let hello = ControlMsg::Hello { pin: "123456".into(), udp_port, fps: 15, bitrate_mbps: 5, audio: false };
+    let hello = ControlMsg::Hello { pin: "123456".into(), udp_port, fps: 15, bitrate_mbps: 5, audio: false, version: 1 };
     write_msg(&mut tcp, &hello).unwrap();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
     let mut reader = MsgReader::new(tcp.try_clone().unwrap());
@@ -346,6 +348,8 @@ fn pin_lockout_blocks_then_rotates() {
             discovery: false,
             pin_lockout_secs: 2,
             encoder: "openh264".into(),
+            proto_v2: false,
+            allow_cleartext_v1: false,
         });
     });
     fn try_pin(port: u16, pin: &str) -> String {
@@ -377,6 +381,7 @@ fn pin_lockout_blocks_then_rotates() {
                 fps: 15,
                 bitrate_mbps: 5,
                 audio: false,
+                version: 1,
             },
         )
         .unwrap();

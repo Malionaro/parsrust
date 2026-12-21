@@ -61,6 +61,32 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
   scrap sendet nur Änderungen (hier 48 Frames/6 s bei animiertem Desktop),
   xcap pollt voll (95 Frames), CPU 8,3 % vs. 36,2 % eines Kerns (s. Issue #5).
 
+## Protokoll v2 (Noise-IK, opt-in `--proto-v2`)
+
+- **Modus-Byte** als erstes TCP-Byte: `I` = IK-Session, `X` = XX-TOFU-Probe
+  (liefert nur den Host-Public-Key, kein Busy, kein PIN), `{` = v1-JSON.
+  Der Host peeked nur 500 ms (Accept-Loop darf nie blockieren); der Client
+  probt *vor* seinem Haupt-Connect, sonst blockiert der Peek.
+- **Handshake**: IK (`Noise_IK_25519_ChaChaPoly_SHA256`, Prologue
+  `parsrust-noise-v2`), Nachrichten längenpräfixiert (u16 BE). Danach ist
+  jeder TCP-Frame `[u16 BE ct-Länge][u64 BE seq][ct]` (AAD leer); das
+  Hello-JSON (mit `version: 2`) ist der erste geschützte Frame — die PIN
+  wird nie vor der Host-Authentifizierung gesendet.
+- **UDP v2**: Magic `PSR2`/`PSA2`, 40-Byte-Header (v1-Felder + u64-seq),
+  Plain-Fragmente 1176 B (Datagramm 1232 B wie v1), AAD = Header.
+  **Ein** Sende-Sequenzraum pro Richtung über TCP+UDP (nonce-Eindeutigkeit!),
+  Empfang über ein gleitendes Replay-Fenster (256) statt strikter Zählung,
+  weil TCP- und UDP-Seqs sich mischen. AEAD-/Replay-Fehler droppen nur das
+  Paket (Zähler), nie die Session.
+- **Schlüssel**: Host-Keypair persistiert (`%APPDATA%\ParsRust\host.key`,
+  64 B priv‖pub, nie still regenerieren), Fingerprint = SHA256 über Pubkey
+  (wird im Host-Log gedruckt). Client: `--host-key` (pinnt) > `known_hosts`
+  (TOFU-Store, atomar) > XX-Probe mit Prompt/`--expect-fingerprint`/`--accept-host-key`.
+- **Fallstricke**: Nagle vs. delayed ACK (Probe-Handshake hing 5 s) →
+  `TCP_NODELAY` auf Probe-/Accept-Sockets + ein zusammenhängender Write
+  fürs Längen-Framing. Default bleibt v1; `--allow-cleartext-v1` (Host)
+  akzeptiert zusätzlich v1-Clients auf derselben Listening-Socket.
+
 ## Protokoll v1
 
 ### TCP-Control (JSON-Lines, eine Nachricht pro Zeile, max. 64 KiB)

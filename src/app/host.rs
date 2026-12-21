@@ -6,12 +6,13 @@ use crate::capture::{even, FrameSource, RawFrame, ScreenSource, TestPatternSourc
 use crate::capture::ScrapScreenSource;
 use crate::codec::VideoEncoder;
 use crate::input_host::HostInput;
+use crate::net::crypto::ControlStream;
 use crate::protocol::{
     fragment, write_msg, ControlMsg, MsgReader, DEFAULT_PORT,
 };
 use anyhow::{Context, Result};
-use std::io::{BufRead, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::io::{BufRead, Read, Write};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +38,10 @@ pub struct HostConfig {
     pub pin_lockout_secs: u32,
     /// Encoder backend: "auto" | "nvenc" | "openh264".
     pub encoder: String,
+    /// Noise-IK protocol v2 (encrypted TCP control); requires a host key.
+    pub proto_v2: bool,
+    /// Also accept v1 cleartext clients (only together with `proto_v2`).
+    pub allow_cleartext_v1: bool,
 }
 
 struct PinState {
@@ -161,6 +166,24 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let ip = local_ip();
 
+    // Protocol v2: the host key must load before the banner/server can start
+    // (no silent fallback to cleartext).
+    let host_priv: Option<Arc<Vec<u8>>> = if cfg.proto_v2 {
+        match crate::net::crypto::load_or_create_host_key() {
+            Ok((privk, pubk)) => {
+                println!("  HostKey: {}", crate::net::crypto::hex_encode(&pubk));
+                println!(
+                    "  Fingerprint: {}",
+                    crate::net::crypto::fingerprint_sha256(&pubk)
+                );
+                Some(Arc::new(privk))
+            }
+            Err(e) => return Err(e).context("Host-Key laden fehlgeschlagen"),
+        }
+    } else {
+        None
+    };
+
     let pin_state = Arc::new(Mutex::new(PinState {
         pin: String::new(),
         wrong_attempts: 0,
@@ -196,6 +219,13 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
     if cfg.test_pattern {
         println!("  Quelle  : TESTMUSTER (kein echtes Capture)");
     }
+    if cfg.proto_v2 {
+        if cfg.allow_cleartext_v1 {
+            println!("  Protokoll: v2 (Noise-IK, TCP verschlüsselt) + v1-Klartext erlaubt");
+        } else {
+            println!("  Protokoll: v2 (Noise-IK, TCP verschlüsselt)");
+        }
+    }
     if cfg.auto_accept {
         println!("  WARNUNG : --auto-accept aktiv (kein Operator-Prompt, nur fuer Tests!)");
     }
@@ -216,6 +246,38 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
                 // mode. Force blocking or every read returns WouldBlock instantly
                 // (regression: session died after the first frame).
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                if cfg.proto_v2 {
+                    // Short peek timeout: the accept loop must never stall
+                    // for long on an idle pre-connection (clients send their
+                    // first byte immediately after connecting).
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut b = [0u8; 1];
+                    match stream.peek(&mut b) {
+                        Ok(n) if n > 0 && b[0] == b'X' => {
+                            eprintln!("Probe: 'X' gepeeked, starte Probe-Thread");
+                            if let Some(host_priv_probe) = host_priv.clone() {
+                                let mut probe_stream = stream;
+                                // handle_probe expects the 'X' mode byte already consumed.
+                                let mut mode = [0u8; 1];
+                                if let Err(e) = probe_stream.read_exact(&mut mode) {
+                                    eprintln!("Probe-Modus-Byte lesen fehlgeschlagen: {e:#}");
+                                    continue;
+                                }
+                                std::thread::spawn(move || {
+                                    if let Err(e) = crate::net::crypto::handle_probe(
+                                        &mut probe_stream,
+                                        host_priv_probe.as_slice(),
+                                    ) {
+                                        eprintln!("Probe-Fehler: {e:#}");
+                                    }
+                                });
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if busy
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_err()
@@ -229,8 +291,84 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
                 let cfg2 = cfg.clone();
                 let pin_state2 = pin_state.clone();
                 let busy2 = busy.clone();
+                let host_priv2 = host_priv.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_session(stream, peer, &cfg2, &pin_state2) {
+                    let result: Result<()> = (|| {
+                        let mut stream = stream;
+                        if cfg2.proto_v2 {
+                            let mut b = [0u8; 1];
+                            let peeked = match stream.peek(&mut b) {
+                                Ok(n) if n > 0 => Some(b[0]),
+                                _ => None,
+                            };
+                            if peeked == Some(b'I') {
+                                let mut mode = [0u8; 1];
+                                if let Err(e) = stream.read_exact(&mut mode) {
+                                    eprintln!("Noise-Modus-Byte lesen fehlgeschlagen: {e:#}");
+                                    return Ok(());
+                                }
+                                let Some(host_priv_session) = host_priv2.as_deref() else {
+                                    eprintln!("Noise-Handshake fehlgeschlagen: kein Host-Key");
+                                    return Ok(());
+                                };
+                                match crate::net::crypto::establish_responder(
+                                    stream,
+                                    host_priv_session,
+                                ) {
+                                    Ok((writer_ctrl, reader_ctrl)) => {
+                                        let arcs = writer_ctrl.transport_arcs();
+                                        handle_session(
+                                            reader_ctrl,
+                                            Arc::new(Mutex::new(writer_ctrl)),
+                                            peer,
+                                            &cfg2,
+                                            &pin_state2,
+                                            true,
+                                            arcs,
+                                        )
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Noise-Handshake fehlgeschlagen: {e:#}");
+                                        Ok(())
+                                    }
+                                }
+                            } else if cfg2.allow_cleartext_v1 {
+                                let reader_ctrl =
+                                    ControlStream::Plain(stream.try_clone()?);
+                                let writer_ctrl =
+                                    ControlStream::Plain(stream.try_clone()?);
+                                handle_session(
+                                    reader_ctrl,
+                                    Arc::new(Mutex::new(writer_ctrl)),
+                                    peer,
+                                    &cfg2,
+                                    &pin_state2,
+                                    false,
+                                    None,
+                                )
+                            } else {
+                                let mut reject_stream = stream;
+                                let _ = reject_stream.write_all(
+                                    b"{\"type\":\"reject\",\"message\":\"Host verlangt Protokoll v2 (Noise-IK): starte Client mit --proto-v2\"}\n",
+                                );
+                                let _ = reject_stream.flush();
+                                Ok(())
+                            }
+                        } else {
+                            let reader_ctrl = ControlStream::Plain(stream.try_clone()?);
+                            let writer_ctrl = ControlStream::Plain(stream.try_clone()?);
+                            handle_session(
+                                reader_ctrl,
+                                Arc::new(Mutex::new(writer_ctrl)),
+                                peer,
+                                &cfg2,
+                                &pin_state2,
+                                false,
+                                None,
+                            )
+                        }
+                    })();
+                    if let Err(e) = result {
                         eprintln!("Session beendet mit Fehler: {e:#}");
                     }
                     busy2.store(false, Ordering::SeqCst);
@@ -342,23 +480,37 @@ fn approve_operator(peer: SocketAddr, auto_accept: bool) -> bool {
 }
 
 fn handle_session(
-    mut stream: TcpStream,
+    reader: ControlStream,
+    writer: Arc<Mutex<ControlStream>>,
     peer: SocketAddr,
     cfg: &HostConfig,
     pin_state: &Arc<Mutex<PinState>>,
+    secure: bool,
+    udp_crypto: Option<(
+        Arc<snow::StatelessTransportState>,
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<Mutex<crate::net::crypto::ReplayWindow>>,
+    )>,
 ) -> Result<()> {
-    stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let _ = reader.set_nodelay(true);
+    let _ = reader.set_read_timeout(Some(Duration::from_secs(10)));
 
-    let mut reader = MsgReader::new(stream.try_clone()?);
+    let mut reader = MsgReader::new(reader);
     let hello = match reader.read_msg() {
-        Some(ControlMsg::Hello { pin, udp_port, audio, .. }) => (pin, udp_port, audio),
+        Some(ControlMsg::Hello { pin, udp_port, audio, version, .. }) => {
+            (pin, udp_port, audio, version)
+        }
         _ => {
-            let _ = write_msg(&mut stream, &ControlMsg::Reject { message: "Erwartet: hello".into() });
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_msg(
+                    &mut *w,
+                    &ControlMsg::Reject { message: "Erwartet: hello".into() },
+                );
+            }
             anyhow::bail!("ungueltiges Handshake von {peer}");
         }
     };
-    let (pin, udp_port, client_audio) = hello;
+    let (pin, udp_port, client_audio, client_version) = hello;
 
     // PIN gate: 5 wrong attempts lock the PIN for pin_lockout_secs
     // (time-based throttling, also against correct-PIN guesses during lock).
@@ -375,31 +527,59 @@ fn handle_session(
         PinGate::Accepted => {}
         PinGate::Locked(secs) => {
             eprintln!("PIN-Pruefung: gesperrt (noch {secs}s), Versuch von {peer} abgelehnt");
-            let _ = write_msg(&mut stream, &ControlMsg::Reject {
-                message: format!("PIN gesperrt (noch {secs}s)"),
-            });
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_msg(
+                    &mut *w,
+                    &ControlMsg::Reject {
+                        message: format!("PIN gesperrt (noch {secs}s)"),
+                    },
+                );
+            }
             anyhow::bail!("PIN gesperrt, Versuch von {peer}");
         }
         PinGate::Wrong => {
-            let _ = write_msg(&mut stream, &ControlMsg::Reject {
-                message: "Falsche PIN".into(),
-            });
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_msg(
+                    &mut *w,
+                    &ControlMsg::Reject {
+                        message: "Falsche PIN".into(),
+                    },
+                );
+            }
             anyhow::bail!("falsche PIN von {peer} (kein PIN-Wert geloggt)");
         }
     }
 
+    if secure && client_version != 2 {
+        if let Ok(mut w) = writer.lock() {
+            let _ = write_msg(
+                &mut *w,
+                &ControlMsg::Reject {
+                    message: "unsupported protocol version: host=v2 client=v1".into(),
+                },
+            );
+        }
+        anyhow::bail!("unsupported protocol version: host=v2 client=v1 von {peer}");
+    }
+
     if !approve_operator(peer, cfg.auto_accept) {
-        let _ = write_msg(&mut stream, &ControlMsg::Reject {
-            message: "Operator hat abgelehnt".into(),
-        });
+        if let Ok(mut w) = writer.lock() {
+            let _ = write_msg(
+                &mut *w,
+                &ControlMsg::Reject {
+                    message: "Operator hat abgelehnt".into(),
+                },
+            );
+        }
         anyhow::bail!("Verbindung von {peer} abgelehnt");
     }
 
-    stream.set_read_timeout(None).ok();
+    if let Ok(w) = writer.lock() {
+        let _ = w.set_read_timeout(None);
+    }
 
     let session_id = u32::from_le_bytes(os_random_bytes::<4>()) | 1;
     let session: String = os_random_bytes::<16>().iter().map(|b| format!("{b:02x}")).collect();
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
 
     let stop = Arc::new(AtomicBool::new(false));
     let force_key = Arc::new(AtomicBool::new(true));
@@ -423,7 +603,7 @@ fn handle_session(
         Ok(m) => m,
         Err(e) => {
             stop.store(true, Ordering::SeqCst);
-            let _ = write_msg(&mut writer.lock().unwrap(), &ControlMsg::Reject {
+            let _ = write_msg(&mut *writer.lock().unwrap(), &ControlMsg::Reject {
                 message: format!("Encoder: {e:#}"),
             });
             anyhow::bail!("Encoder: {e:#}");
@@ -443,6 +623,7 @@ fn handle_session(
         let force2 = force_key.clone();
         let frames2 = frames_sent.clone();
         let bitrate_target2 = target_bitrate.clone();
+        let udp_send2 = udp_crypto.clone();
         let fps_target2 = target_fps.clone();
         let bytes2 = bytes_sent.clone();
         let writer2 = writer.clone();
@@ -526,7 +707,26 @@ fn handle_session(
                 }
                 frame_id = frame_id.wrapping_add(1);
                 let ts = session_start.elapsed().as_millis() as u64;
-                let packets = fragment(session_id, frame_id, ts, frame.width, frame.height, is_key, &bytes);
+                let packets: Vec<Vec<u8>> = if let Some((state, seq_arc, _)) = &udp_send2 {
+                    crate::net::protocol::fragment_packets(
+                        session_id,
+                        frame_id,
+                        ts,
+                        frame.width,
+                        frame.height,
+                        is_key,
+                        &bytes,
+                        crate::net::protocol::V2_PLAIN_CHUNK,
+                    )
+                    .iter()
+                    .filter_map(|p| {
+                        let s = seq_arc.fetch_add(1, Ordering::SeqCst);
+                        p.encode_v2(s, state)
+                    })
+                    .collect()
+                } else {
+                    fragment(session_id, frame_id, ts, frame.width, frame.height, is_key, &bytes)
+                };
                 let mut failed = false;
                 for (i, p) in packets.iter().enumerate() {
                     // Burst pacing: at most 16 packets per millisecond
@@ -557,7 +757,7 @@ fn handle_session(
                         bytes_sent: bytes2.load(Ordering::Relaxed),
                     };
                     if let Ok(mut w) = writer2.lock() {
-                        let _ = write_msg(&mut w, &stats);
+                        let _ = write_msg(&mut *w, &stats);
                     }
                 }
             }
@@ -568,7 +768,7 @@ fn handle_session(
     let (width, height, input_w, input_h) = match dims_rx.recv() {
         Ok(Ok(d)) => d,
         Ok(Err(e)) => {
-            let _ = write_msg(&mut writer.lock().unwrap(), &ControlMsg::Reject {
+            let _ = write_msg(&mut *writer.lock().unwrap(), &ControlMsg::Reject {
                 message: e.clone(),
             });
             stop.store(true, Ordering::SeqCst);
@@ -577,13 +777,14 @@ fn handle_session(
         Err(_) => anyhow::bail!("Send-Thread beendet vor Sitzungsstart"),
     };
     let negotiated_audio = cfg.audio && client_audio;
-    write_msg(&mut writer.lock().unwrap(), &ControlMsg::Welcome {
+    write_msg(&mut *writer.lock().unwrap(), &ControlMsg::Welcome {
         session,
         session_id,
         width,
         height,
         fps: cfg.fps,
         audio: negotiated_audio,
+        version: if secure { 2 } else { 1 },
     })?;
     let _ = start_tx.send(());
     println!("Session aktiv mit {peer}: {width}x{height} @ {} fps, Audio: {}", cfg.fps,
@@ -595,6 +796,7 @@ fn handle_session(
     let audio_handle = if negotiated_audio {
         let stop_a = stop.clone();
         let sent_a = audio_sent.clone();
+        let udp_send_a = udp_crypto.clone();
         let testp = cfg.test_pattern;
         Some(std::thread::spawn(move || {
             use crate::audio::AudioSource as _;
@@ -647,7 +849,19 @@ fn handle_session(
                     payload,
                 );
                 seq = seq.wrapping_add(1);
-                if udp_a.send_to(&pkt.encode(), udp_target).is_ok() {
+                let wire = if let Some((state, seq_arc, _)) = &udp_send_a {
+                    if pkt.payload.len() > crate::net::protocol::V2_PLAIN_CHUNK {
+                        continue;
+                    }
+                    let s = seq_arc.fetch_add(1, Ordering::SeqCst);
+                    match pkt.encode_v2(s, state) {
+                        Some(w) => w,
+                        None => continue,
+                    }
+                } else {
+                    pkt.encode()
+                };
+                if udp_a.send_to(&wire, udp_target).is_ok() {
                     sent_a.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -673,7 +887,7 @@ fn handle_session(
                             shape: sample.shape,
                         };
                         if let Ok(mut w) = writer_c.lock() {
-                            let _ = write_msg(&mut w, &msg);
+                            let _ = write_msg(&mut *w, &msg);
                         }
                     }
                 }

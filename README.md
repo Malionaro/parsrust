@@ -190,8 +190,14 @@ ParsRust/
 
 ## Sicherheit
 
-- **Unverschlüsselt (v1).** Bildschirminhalt, Eingaben und PIN sind im Klartext
+- **Unverschlüsselt (v1-Default).** Bildschirminhalt, Eingaben und PIN sind im Klartext
   lesbar. Nur im vertrauten LAN/Loopback nutzen, **kein Port-Forwarding**.
+- **Protokoll v2 (opt-in, `--proto-v2` beidseitig)**: Noise-IK-verschlüsseltes
+  TCP + UDP (PSR2/PSA2, Replay-Schutz). Host-Key wird persistiert
+  (`%APPDATA%\ParsRust\host.key`, Fingerprint im Host-Log), der Client lernt
+  den Host per TOFU/`known_hosts` oder pinnt ihn mit `--host-key`.
+  Nachweis: `scripts/test-secure-loopback.ps1`. Der Default bleibt v1, bis
+  die Umstellung als eigener Schritt freigegeben wird.
 - Die 6-stellige PIN (~20 Bit) ist ein Pairing-Code, kein Passwort.
   Schutz: 5 Fehlversuche → PIN-Sperre für 60 s (`--pin-lockout-secs`, auch die
 korrekte PIN wird dann abgelehnt), danach rotiert die PIN; der Client pinnt

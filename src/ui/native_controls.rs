@@ -55,9 +55,11 @@ pub struct NativeSidebar {
     todo_path: PathBuf,
     in_sidebar: Arc<AtomicBool>,
     relative: Arc<AtomicBool>,
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<Mutex<crate::net::crypto::ControlStream>>,
     proxy: Option<EventLoopProxy<UserEvent>>,
     mouse_tracked: bool,
+    brush_panel: usize,
+    brush_edit: usize,
 }
 
 // ---------- Win32 FFI (user32 / comctl32) ----------
@@ -97,6 +99,35 @@ extern "system" {
     fn ScreenToClient(hwnd: *mut c_void, point: *mut Point) -> i32;
     fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
     fn TrackMouseEvent(track: *const TrackMouseEvent) -> i32;
+    fn DrawTextW(
+        hdc: *mut c_void,
+        text: *const u16,
+        count: i32,
+        rect: *mut Rect,
+        format: u32,
+    ) -> i32;
+    fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
+    fn FrameRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
+    fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+    fn CreatePen(style: u32, width: u32, color: u32) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn Polyline(hdc: *mut c_void, points: *const Point, count: i32) -> i32;
+    fn RoundRect(hdc: *mut c_void, x1: i32, y1: i32, x2: i32, y2: i32, rx: i32, ry: i32) -> i32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(hwnd: *mut c_void, sub_app: *const u16, sub_list: *const u16) -> i32;
 }
 
 #[cfg(windows)]
@@ -214,6 +245,67 @@ const VK_ESCAPE: u32 = 0x1B;
 const VK_SCROLL: u32 = 0x91;
 #[cfg(windows)]
 const TME_LEAVE: u32 = 0x0000_0002;
+#[cfg(windows)]
+const BS_OWNERDRAW: u32 = 0x0000_000B;
+#[cfg(windows)]
+const WM_DRAWITEM: u32 = 0x002B;
+#[cfg(windows)]
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+#[cfg(windows)]
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+#[cfg(windows)]
+const WM_CTLCOLORBTN: u32 = 0x0135;
+#[cfg(windows)]
+const ODS_CHECKED: u32 = 0x0001;
+#[cfg(windows)]
+const ODS_SELECTED: u32 = 0x0001;
+#[cfg(windows)]
+const DT_LEFT: u32 = 0x0000;
+#[cfg(windows)]
+const DT_CENTER: u32 = 0x0001;
+#[cfg(windows)]
+const DT_VCENTER: u32 = 0x0004;
+#[cfg(windows)]
+const DT_SINGLELINE: u32 = 0x0020;
+#[cfg(windows)]
+const PS_SOLID: u32 = 0;
+
+// Parsec-like dark palette (COLORREF = 0x00BBGGRR).
+#[cfg(windows)]
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+#[cfg(windows)]
+const COL_BG: u32 = rgb(30, 30, 30);
+#[cfg(windows)]
+const COL_PANEL: u32 = rgb(37, 37, 37);
+#[cfg(windows)]
+const COL_EDIT: u32 = rgb(42, 42, 42);
+#[cfg(windows)]
+const COL_ACCENT: u32 = rgb(45, 156, 219);
+#[cfg(windows)]
+const COL_ACCENT_DARK: u32 = rgb(30, 110, 160);
+#[cfg(windows)]
+const COL_TEXT: u32 = rgb(235, 235, 235);
+#[cfg(windows)]
+const COL_MUTED: u32 = rgb(154, 160, 166);
+#[cfg(windows)]
+const COL_BORDER: u32 = rgb(90, 90, 90);
+#[cfg(windows)]
+const COL_BOX: u32 = rgb(51, 51, 51);
+
+#[cfg(windows)]
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_state: u32,
+    item_action: u32,
+    hwnd_item: *mut c_void,
+    hdc: *mut c_void,
+    rc_item: Rect,
+    item_data: usize,
+}
 
 #[cfg(windows)]
 const ID_CHECK_FIRST: u32 = 100;
@@ -284,7 +376,7 @@ fn create_control(
 ) -> *mut c_void {
     let class_w = wide(class);
     let text_w = wide(text);
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_w.as_ptr(),
@@ -299,7 +391,15 @@ fn create_control(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
+    };
+    if !hwnd.is_null() {
+        // Explorer dark theme for EDIT/TRACKBAR (buttons are owner-drawn).
+        let theme = wide("Explorer");
+        unsafe {
+            SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+        }
     }
+    hwnd
 }
 
 #[cfg(windows)]
@@ -335,6 +435,105 @@ fn snapshot_todo(todo: &Arc<Mutex<TodoList>>) -> Vec<(String, bool)> {
         Err(p) => p.into_inner(),
     };
     list.items.iter().map(|it| (it.title.clone(), it.done)).collect()
+}
+
+/// Owner-drawn checkbox: dark box (accent + white check when checked),
+/// label text right of the box (muted when done).
+#[cfg(windows)]
+unsafe fn draw_checkbox_button(state: &NativeSidebar, dis: &DrawItemStruct) {
+    let hdc = dis.hdc;
+    let rc = &dis.rc_item;
+    let checked = dis.item_state & ODS_CHECKED != 0;
+    let bg = CreateSolidBrush(COL_BG);
+    FillRect(hdc, rc, bg);
+    DeleteObject(bg);
+    let box_size = 16;
+    let by = rc.top + ((rc.bottom - rc.top) - box_size) / 2;
+    let bx = rc.left + 2;
+    let box_rect = Rect {
+        left: bx,
+        top: by,
+        right: bx + box_size,
+        bottom: by + box_size,
+    };
+    let fill = CreateSolidBrush(if checked { COL_ACCENT } else { COL_BOX });
+    FillRect(hdc, &box_rect, fill);
+    DeleteObject(fill);
+    let border = CreateSolidBrush(COL_BORDER);
+    FrameRect(hdc, &box_rect, border);
+    DeleteObject(border);
+    if checked {
+        let pen = CreatePen(PS_SOLID, 2, rgb(255, 255, 255));
+        let old = SelectObject(hdc, pen);
+        let pts = [
+            Point { x: bx + 3, y: by + 8 },
+            Point { x: bx + 7, y: by + 12 },
+            Point { x: bx + 14, y: by + 4 },
+        ];
+        Polyline(hdc, pts.as_ptr(), 3);
+        if !old.is_null() {
+            SelectObject(hdc, old);
+        }
+        DeleteObject(pen);
+    }
+    let idx = (dis.ctl_id - ID_CHECK_FIRST) as usize;
+    if let Some(label) = state.labels.get(idx) {
+        SetTextColor(hdc, if checked { COL_MUTED } else { COL_TEXT });
+        SetBkColor(hdc, COL_BG);
+        let text_w = wide(label);
+        let mut trect = Rect {
+            left: bx + box_size + 8,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        DrawTextW(
+            hdc,
+            text_w.as_ptr(),
+            (text_w.len() as i32 - 1).max(0),
+            &mut trect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
+/// Owner-drawn connect button: accent-blue rounded rect, white label
+/// (darker blue while pressed).
+#[cfg(windows)]
+unsafe fn draw_connect_button(dis: &DrawItemStruct) {
+    let hdc = dis.hdc;
+    let rc = &dis.rc_item;
+    let pressed = dis.item_state & ODS_SELECTED != 0;
+    let color = if pressed { COL_ACCENT_DARK } else { COL_ACCENT };
+    let brush = CreateSolidBrush(color);
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+    if !old_b.is_null() {
+        SelectObject(hdc, old_b);
+    }
+    if !old_p.is_null() {
+        SelectObject(hdc, old_p);
+    }
+    DeleteObject(brush);
+    DeleteObject(pen);
+    SetTextColor(hdc, rgb(255, 255, 255));
+    SetBkColor(hdc, color);
+    let text_w = wide("Verbinden");
+    let mut trect = Rect {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    DrawTextW(
+        hdc,
+        text_w.as_ptr(),
+        (text_w.len() as i32 - 1).max(0),
+        &mut trect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
 }
 
 /// Subclass procedure installed on the parent window and every checkbox.
@@ -388,7 +587,12 @@ unsafe extern "system" fn subclass_proc(
                     } else {
                         state.checkboxes[idx] as *mut c_void
                     };
-                    let done = SendMessageW(child, BM_GETCHECK, 0, 0) != 0;
+                    // Owner-drawn buttons do not auto-toggle: flip manually.
+                    let cur = SendMessageW(child, BM_GETCHECK, 0, 0);
+                    let new_val = if cur == 0 { 1 } else { 0 };
+                    SendMessageW(child, BM_SETCHECK, new_val as usize, 0);
+                    InvalidateRect(child, std::ptr::null(), 1);
+                    let done = new_val != 0;
                     let mut list = match state.todo.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
@@ -403,6 +607,44 @@ unsafe extern "system" fn subclass_proc(
                 }
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DrawItemStruct);
+            if dis.ctl_id == ID_CONNECT {
+                draw_connect_button(dis);
+                return 1;
+            }
+            if dis.ctl_id >= ID_CHECK_FIRST {
+                draw_checkbox_button(state, dis);
+                return 1;
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as *mut c_void;
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_EDIT);
+            state.brush_edit as isize
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as *mut c_void;
+            let child = lparam as usize;
+            let color = if child == state.title_label {
+                COL_ACCENT
+            } else if child == state.stats_label || child == state.mode_label {
+                COL_MUTED
+            } else {
+                COL_TEXT
+            };
+            SetTextColor(hdc, color);
+            SetBkColor(hdc, COL_BG);
+            state.brush_panel as isize
+        }
+        WM_CTLCOLORBTN => {
+            let hdc = wparam as *mut c_void;
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_BG);
+            state.brush_panel as isize
         }
         WM_MOUSEMOVE => {
             let parent = state.parent_hwnd as *mut c_void;
@@ -477,11 +719,11 @@ unsafe extern "system" fn subclass_proc(
                     }
                     match state.writer.lock() {
                         Ok(mut lock) => {
-                            let _ = write_msg(&mut lock, &ControlMsg::SetFps { fps: pos });
+                            let _ = write_msg(&mut *lock, &ControlMsg::SetFps { fps: pos });
                         }
                         Err(p) => {
                             let _ = write_msg(
-                                &mut p.into_inner(),
+                                &mut *p.into_inner(),
                                 &ControlMsg::SetFps { fps: pos },
                             );
                         }
@@ -501,13 +743,13 @@ unsafe extern "system" fn subclass_proc(
                     match state.writer.lock() {
                         Ok(mut lock) => {
                             let _ = write_msg(
-                                &mut lock,
+                                &mut *lock,
                                 &ControlMsg::SetBitrate { bitrate_mbps: pos },
                             );
                         }
                         Err(p) => {
                             let _ = write_msg(
-                                &mut p.into_inner(),
+                                &mut *p.into_inner(),
                                 &ControlMsg::SetBitrate { bitrate_mbps: pos },
                             );
                         }
@@ -545,7 +787,7 @@ impl NativeSidebar {
         todo_path: PathBuf,
         in_sidebar: Arc<AtomicBool>,
         relative: Arc<AtomicBool>,
-        writer: Arc<Mutex<TcpStream>>,
+        writer: Arc<Mutex<crate::net::crypto::ControlStream>>,
         proxy: EventLoopProxy<UserEvent>,
         initial_host: &str,
         initial_pin: &str,
@@ -557,6 +799,9 @@ impl NativeSidebar {
         }
         let snapshot = snapshot_todo(&todo);
         let labels: Vec<String> = snapshot.iter().map(|(t, _)| t.clone()).collect();
+        // Cached dark brushes for WM_CTLCOLOR* (leaked for process lifetime).
+        let brush_panel = unsafe { CreateSolidBrush(COL_BG) } as usize;
+        let brush_edit = unsafe { CreateSolidBrush(COL_EDIT) } as usize;
 
         let mut state = NativeSidebar {
             parent_hwnd,
@@ -584,6 +829,8 @@ impl NativeSidebar {
             writer,
             proxy: Some(proxy),
             mouse_tracked: false,
+            brush_panel,
+            brush_edit,
         };
 
         unsafe {
@@ -615,7 +862,7 @@ impl NativeSidebar {
                 let check = create_control(
                     "BUTTON",
                     text,
-                    BS_AUTOCHECKBOX,
+                    BS_OWNERDRAW,
                     x + 12,
                     24 + i as i32 * 28,
                     w,
@@ -721,7 +968,7 @@ impl NativeSidebar {
             let connect = create_control(
                 "BUTTON",
                 "Verbinden",
-                BS_PUSHBUTTON,
+                BS_OWNERDRAW,
                 x + 12,
                 conn_y + 102,
                 160,
@@ -831,7 +1078,7 @@ impl NativeSidebar {
         _todo_path: PathBuf,
         _in_sidebar: Arc<AtomicBool>,
         _relative: Arc<AtomicBool>,
-        _writer: Arc<Mutex<TcpStream>>,
+        _writer: Arc<Mutex<crate::net::crypto::ControlStream>>,
         _proxy: EventLoopProxy<UserEvent>,
         _initial_host: &str,
         _initial_pin: &str,
@@ -1035,7 +1282,7 @@ impl NativeSidebar {
                     let check = create_control(
                         "BUTTON",
                         text,
-                        BS_AUTOCHECKBOX,
+                        BS_OWNERDRAW,
                         x + 12,
                         24 + i as i32 * 28,
                         w,

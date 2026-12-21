@@ -57,6 +57,12 @@ enum Command {
         /// Encoder-Backend: auto (NVENC mit Software-Fallback), nvenc, openh264
         #[arg(long, default_value = "auto")]
         encoder: String,
+        /// Noise-IK-verschlüsseltes Protokoll v2 (TCP); Host-Key wird in %APPDATA%\ParsRust\host.key persistiert
+        #[arg(long)]
+        proto_v2: bool,
+        /// v1-Klartext-Clients zusätzlich akzeptieren (nur Tests/LAN)
+        #[arg(long)]
+        allow_cleartext_v1: bool,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -96,6 +102,18 @@ enum Command {
         /// Native Win32-Sidebar (Checkboxen/Labels) statt Mini-Font-Sidebar
         #[arg(long)]
         native_sidebar: bool,
+        /// Noise-IK-verschlüsseltes Protokoll v2 (TCP)
+        #[arg(long)]
+        proto_v2: bool,
+        /// Host-Public-Key Hex (64 Zeichen) pinnen
+        #[arg(long)]
+        host_key: Option<String>,
+        /// Erwarteter Host-Fingerprint (z.B. SHA256:AB:CD:...)
+        #[arg(long)]
+        expect_fingerprint: Option<String>,
+        /// TOFU-Host-Key ohne Prompt akzeptieren (Tests)
+        #[arg(long)]
+        accept_host_key: bool,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -110,7 +128,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, allow_cleartext_v1 } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -125,9 +143,11 @@ fn main() {
                 discovery: !no_discovery,
                 pin_lockout_secs,
                 encoder,
+                proto_v2,
+                allow_cleartext_v1,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, host_key, expect_fingerprint, accept_host_key } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -141,6 +161,10 @@ fn main() {
                 simulate_loss_percent: simulate_loss.min(90),
                 discover,
                 native_sidebar,
+                proto_v2,
+                host_key,
+                expect_fingerprint,
+                accept_host_key,
             })
         }
         Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),
