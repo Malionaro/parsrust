@@ -19,5 +19,5 @@ pub mod ui;
 
 pub use app::{client, host, input_host, selftest, todo};
 pub use media::{audio, capture, codec, cursor, gamepad};
-pub use net::{crypto, discovery, framepipe, protocol};
+pub use net::{crypto, discovery, framepipe, protocol, relay};
 pub use ui::{display, launcher, minifont};

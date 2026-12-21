@@ -77,7 +77,8 @@ public sealed class BackendSession : IDisposable
         return result;
     }
 
-    public void StartClient(string host, string pin, int fps, int bitrateMbps, bool audio, bool protoV2)
+    public void StartClient(string host, string pin, int fps, int bitrateMbps, bool audio, bool protoV2,
+                            string? relayServer = null, string? relayCode = null)
     {
         var backend = ResolveBackendPath();
         var pipeName = $"parsrust-ui-{Environment.ProcessId}";
@@ -93,7 +94,15 @@ public sealed class BackendSession : IDisposable
             StandardErrorEncoding = Encoding.UTF8,
         };
         psi.ArgumentList.Add("client");
-        psi.ArgumentList.Add("--host"); psi.ArgumentList.Add(host);
+        if (!string.IsNullOrWhiteSpace(relayServer) && !string.IsNullOrWhiteSpace(relayCode))
+        {
+            psi.ArgumentList.Add("--relay"); psi.ArgumentList.Add(relayServer.Trim());
+            psi.ArgumentList.Add("--relay-code"); psi.ArgumentList.Add(relayCode.Trim());
+        }
+        else
+        {
+            psi.ArgumentList.Add("--host"); psi.ArgumentList.Add(host);
+        }
         psi.ArgumentList.Add("--pin"); psi.ArgumentList.Add(pin);
         psi.ArgumentList.Add("--fps"); psi.ArgumentList.Add(fps.ToString());
         psi.ArgumentList.Add("--bitrate-mbps"); psi.ArgumentList.Add(bitrateMbps.ToString());

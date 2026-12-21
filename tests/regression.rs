@@ -273,6 +273,8 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             proto_v2: false,
             allow_cleartext_v1: false,
             gamepad: false,
+            relay: None,
+            relay_code: None,
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -352,6 +354,8 @@ fn pin_lockout_blocks_then_rotates() {
             proto_v2: false,
             allow_cleartext_v1: false,
             gamepad: false,
+            relay: None,
+            relay_code: None,
         });
     });
     fn try_pin(port: u16, pin: &str) -> String {

@@ -139,22 +139,42 @@ lokal verbraucht und **nicht** als ferngesteuerte Maus weitergeschickt).
 Der Host zeigt beim Start seine öffentliche IP an (`Internet: <IP>:47990`).
 Damit ein Client aus einem anderen Netz verbinden kann, gibt es zwei Wege:
 
-1. **Portweiterleitung am Router**: TCP **und** UDP 47990 auf die LAN-IP des
+1. **Relay-Server (ohne Portweiterleitung am Host, Windows & Linux)**:
+   Auf einem erreichbaren Server (z. B. kleiner Linux-VPS oder eigener Windows-Rechner)
+   starten:
+
+   ```sh
+   parsrust relay --listen 0.0.0.0:47998
+   ```
+
+   Im WinUI-Frontend unter **Einstellungen → Relay-Server (Internet)**
+   „Über Relay-Server verbinden“ aktivieren, Server-Adresse (`IP:Port`) und
+   einen numerischen Relay-Code (z. B. `424242`) eintragen (wird in
+   `%APPDATA%\ParsRust\ui-settings.json` gespeichert). Danach nutzen sowohl
+   **Host** als auch **Computers → Verbinden** automatisch den Relay-Server.
+   Per CLI:
+
+   ```sh
+   parsrust host --relay <SERVER>:47998 --relay-code 424242
+   parsrust client --relay <SERVER>:47998 --relay-code 424242 --pin <PIN>
+   ```
+
+   Mit Protokoll v2 (Standard) bleibt der Verkehr Ende-zu-Ende
+   Noise-IK-verschlüsselt — der Relay sieht keine Klartext-Inhalte.
+2. **Portweiterleitung am Router**: TCP **und** UDP 47990 auf die LAN-IP des
    Host-PCs weiterleiten. Der Client trägt dann die öffentliche IP ein
    (`parsrust client --host <öffentliche-IP>:47990 --pin <PIN>` oder im
    WinUI-Frontend unter „Computers“ manuell). Windows-Firewall für das
    (private) Netzwerk muss den Port erlauben.
-2. **VPN (empfohlen, keine offene Ports)**: Host und Client z. B. per
+3. **VPN (keine offenen Ports nötig)**: Host und Client z. B. per
    Tailscale oder WireGuard verbinden und zur VPN-IP des Hosts verbinden —
    läuft dann wie im LAN, mDNS-Discovery inklusive.
 
 - Sicherheit: Standard ist Protokoll v2 (Noise-IK-verschlüsselt). **Niemals**
   `--no-proto-v2` über das Internet verwenden, PIN geheim halten und den
   Operator-Prompt am Host nicht mit `--auto-accept` abschalten.
-- Grenzen: Es gibt (noch) kein zentrales Relay/NAT-Traversal wie bei Parsec
-  und kein UPnP-Auto-Portmapping — ohne Portweiterleitung oder VPN ist der
-  Host aus fremden Netzen nicht erreichbar. mDNS-Discovery funktioniert nur
-  im lokalen Netz.
+- Grenzen: Kein UPnP-Auto-Portmapping; mDNS-Discovery funktioniert nur im
+  lokalen Netz.
 - Auflösung: Der Host streamt standardmäßig in **nativer Auflösung** jeder
   Anzeige (auch Ultrawide, z. B. 3840×1080); mit `--max-width 1920` lässt
   sich die Breite zum Bandbreitesparen begrenzen.

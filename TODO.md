@@ -30,4 +30,5 @@
 - [x] Verschlüsselte Verbindung (Noise-IK v2, Default): TCP + UDP (PSR2/PSA2) AEAD-verschlüsselt, Host-Key-Persistenz, TOFU/known_hosts, Replay-Fenster — Secure-Loopback-E2E OK
 - [ ] Protokoll v2 zum Default machen (v1-Klartext nur noch per explizitem Flag) — Entscheidung offen
 - [x] Auto-Erkennung im LAN (mDNS): Host-Announcement (_parsrust._tcp, keine Secrets im TXT) + client --discover, nach Instanz gruppiert
+- [x] Relay-Server (Windows + Linux, reines std-Rust): `parsrust relay --listen 0.0.0.0:47998`, Host/Client `--relay` + `--relay-code`, TCP-Signaling-Splice + UDP-Weiterleitung (12-Byte-Header, gemeinsamer Host-UDP-Socket für Video+Audio), WinUI-Einstellungsseite mit Persistenz (`ui-settings.json`) — Live-E2E OK (120 Frames, 0 Fehler, Audio OK)
 - [ ] Multi-Monitor-Auswahl + Fenster-/Auflösungswechsel zur Laufzeit

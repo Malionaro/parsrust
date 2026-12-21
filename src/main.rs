@@ -70,6 +70,12 @@ enum Command {
         /// Gamepad-Eingaben an virtuelles Pad weiterleiten (ViGEm-Treiber nötig, sonst Mock-Sink)
         #[arg(long)]
         gamepad: bool,
+        /// Optionaler Relay-Server (z.B. relay.example.com:47998) fuer NAT-Traversal ohne Portfreigabe
+        #[arg(long)]
+        relay: Option<String>,
+        /// Numerischer Relay-Code (z.B. 424242), zusammen mit --relay
+        #[arg(long = "relay-code")]
+        relay_code: Option<String>,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -139,6 +145,18 @@ enum Command {
         /// Eingaben als JSON-Zeilen (InputEvent-Wireformat) von stdin lesen (externe UI)
         #[arg(long = "input-stdin")]
         input_stdin: bool,
+        /// Optionaler Relay-Server (z.B. relay.example.com:47998) statt --host
+        #[arg(long)]
+        relay: Option<String>,
+        /// Numerischer Relay-Code (z.B. 424242), zusammen mit --relay
+        #[arg(long = "relay-code")]
+        relay_code: Option<String>,
+    },
+    /// Relay-Server (TCP-Signaling + UDP-Weiterleitung, plattformunabhaengig: Windows + Linux)
+    Relay {
+        /// Listen-Adresse (TCP + UDP auf demselben Port)
+        #[arg(long, default_value = "0.0.0.0:47998")]
+        listen: String,
     },
     /// Hosts per mDNS suchen und als JSON ausgeben (fuer externe UIs, z.B. C#)
     DiscoverJson {
@@ -182,8 +200,10 @@ fn main() {
             no_launcher: false,
             frame_pipe: None,
             input_stdin: false,
+            relay: None,
+            relay_code: None,
         }),
-        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad }) => {
+        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad, relay, relay_code }) => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -201,9 +221,11 @@ fn main() {
                 proto_v2: proto_v2 || !no_proto_v2,
                 allow_cleartext_v1,
                 gamepad,
+                relay,
+                relay_code,
             })
         }
-        Some(Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad, launcher, no_launcher, frame_pipe, input_stdin }) => {
+        Some(Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad, launcher, no_launcher, frame_pipe, input_stdin, relay, relay_code }) => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -226,8 +248,11 @@ fn main() {
                 no_launcher,
                 frame_pipe,
                 input_stdin,
+                relay,
+                relay_code,
             })
         }
+        Some(Command::Relay { listen }) => parsrust::relay::run_relay(&listen),
         Some(Command::DiscoverJson { timeout_ms }) => {
             let found = parsrust::discovery::discover(std::time::Duration::from_millis(timeout_ms))
                 .unwrap_or_default();

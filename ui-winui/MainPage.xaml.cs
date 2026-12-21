@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -21,10 +22,24 @@ public sealed partial class MainPage : Page
     private int _fw, _fh;
     private bool _inViewer;
     private float _lastNx = -1, _lastNy = -1;
+    private bool _settingsLoaded;
+
+    private static string SettingsPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "ParsRust",
+        "ui-settings.json");
+
+    private sealed class UiSettings
+    {
+        public bool RelayEnabled { get; set; }
+        public string RelayServer { get; set; } = "";
+        public string RelayCode { get; set; } = "";
+    }
 
     public MainPage()
     {
         InitializeComponent();
+        LoadSettings();
         Loaded += MainPage_Loaded;
         Unloaded += (_, _) =>
         {
@@ -32,6 +47,90 @@ public sealed partial class MainPage : Page
             _session = null;
             StopHostProcess();
         };
+    }
+
+    private void LoadSettings()
+    {
+        try
+        {
+            if (File.Exists(SettingsPath))
+            {
+                var s = JsonSerializer.Deserialize<UiSettings>(File.ReadAllText(SettingsPath));
+                if (s != null)
+                {
+                    ToggleRelay.IsOn = s.RelayEnabled;
+                    InputRelayServer.Text = s.RelayServer ?? "";
+                    InputRelayCode.Text = s.RelayCode ?? "";
+                }
+            }
+        }
+        catch { }
+        _settingsLoaded = true;
+        UpdateRelayHint();
+    }
+
+    private void SaveSettings()
+    {
+        if (!_settingsLoaded) return;
+        try
+        {
+            var dir = Path.GetDirectoryName(SettingsPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var s = new UiSettings
+            {
+                RelayEnabled = ToggleRelay.IsOn,
+                RelayServer = InputRelayServer.Text.Trim(),
+                RelayCode = InputRelayCode.Text.Trim(),
+            };
+            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(s));
+        }
+        catch { }
+    }
+
+    private (string? Server, string? Code) GetActiveRelay()
+    {
+        if (!ToggleRelay.IsOn) return (null, null);
+        var srv = InputRelayServer.Text.Trim();
+        var code = InputRelayCode.Text.Trim();
+        if (string.IsNullOrEmpty(srv) || string.IsNullOrEmpty(code)) return (null, null);
+        return (srv, code);
+    }
+
+    private void UpdateRelayHint()
+    {
+        if (TxtRelayHint == null) return;
+        if (ToggleRelay.IsOn)
+        {
+            var (srv, code) = GetActiveRelay();
+            if (srv != null && code != null)
+            {
+                TxtRelayHint.Text = $"Relay aktiv: {srv} (Code {code})";
+                TxtRelayHint.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                TxtRelayHint.Text = "Relay aktiv — bitte Server (IP:Port) und Code unter Einstellungen eintragen.";
+                TxtRelayHint.Visibility = Visibility.Visible;
+            }
+        }
+        else
+        {
+            TxtRelayHint.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void RelaySetting_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsLoaded) return;
+        SaveSettings();
+        UpdateRelayHint();
+    }
+
+    private void RelayText_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (!_settingsLoaded) return;
+        SaveSettings();
+        UpdateRelayHint();
     }
 
     private async void MainPage_Loaded(object sender, RoutedEventArgs e)
@@ -111,6 +210,12 @@ public sealed partial class MainPage : Page
             psi.ArgumentList.Add(((int)BitrateSlider.Value).ToString());
             if (!ToggleAudio.IsOn) psi.ArgumentList.Add("--no-audio");
             if (!ToggleProtoV2.IsOn) psi.ArgumentList.Add("--no-proto-v2");
+            var (relaySrv, relayCode) = GetActiveRelay();
+            if (relaySrv != null && relayCode != null)
+            {
+                psi.ArgumentList.Add("--relay"); psi.ArgumentList.Add(relaySrv);
+                psi.ArgumentList.Add("--relay-code"); psi.ArgumentList.Add(relayCode);
+            }
             var proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("Host-Prozess konnte nicht gestartet werden.");
             _hostProc = proc;
@@ -172,6 +277,7 @@ public sealed partial class MainPage : Page
         TxtHostAddress.Text = "—";
         TxtHostPin.Text = "—";
         TxtHostInternet.Text = "—";
+        TxtHostRelay.Text = "—";
         UpdateCopyButtons();
     }
 
@@ -209,6 +315,10 @@ public sealed partial class MainPage : Page
             var rest = t["Internet:".Length..].Trim();
             TxtHostInternet.Text = rest.Split(' ')[0];
         }
+        else if (t.StartsWith("Relay") && t.Contains(':'))
+        {
+            TxtHostRelay.Text = t[(t.IndexOf(':') + 1)..].Trim();
+        }
         else if (t.Contains("Session aktiv"))
         {
             TxtHostStatus.Text = "Aktiv — Client verbunden";
@@ -228,6 +338,7 @@ public sealed partial class MainPage : Page
         BtnCopyAddress.IsEnabled = IsRealValue(TxtHostAddress.Text);
         BtnCopyPin.IsEnabled = IsRealValue(TxtHostPin.Text);
         BtnCopyInternet.IsEnabled = IsRealValue(TxtHostInternet.Text);
+        BtnCopyRelay.IsEnabled = IsRealValue(TxtHostRelay.Text);
         BtnCopyAll.IsEnabled = IsRealValue(TxtHostPin.Text) || IsRealValue(TxtHostAddress.Text);
     }
 
@@ -249,13 +360,20 @@ public sealed partial class MainPage : Page
     private void BtnCopyInternet_Click(object sender, RoutedEventArgs e)
         => CopyText(TxtHostInternet.Text, "Internet-Adresse kopiert");
 
+    private void BtnCopyRelay_Click(object sender, RoutedEventArgs e)
+        => CopyText(TxtHostRelay.Text, "Relay-Info kopiert");
+
     private void BtnCopyAll_Click(object sender, RoutedEventArgs e)
     {
         var lines = new List<string>();
         if (IsRealValue(TxtHostAddress.Text)) lines.Add($"Adresse: {TxtHostAddress.Text}");
         if (IsRealValue(TxtHostPin.Text)) lines.Add($"PIN: {TxtHostPin.Text}");
         if (IsRealValue(TxtHostInternet.Text)) lines.Add($"Internet: {TxtHostInternet.Text}");
-        if (IsRealValue(TxtHostAddress.Text) && IsRealValue(TxtHostPin.Text))
+        if (IsRealValue(TxtHostRelay.Text)) lines.Add($"Relay: {TxtHostRelay.Text}");
+        var (relaySrv, relayCode) = GetActiveRelay();
+        if (relaySrv != null && relayCode != null && IsRealValue(TxtHostPin.Text))
+            lines.Add($"Client (Relay): parsrust client --relay {relaySrv} --relay-code {relayCode} --pin {TxtHostPin.Text}");
+        else if (IsRealValue(TxtHostAddress.Text) && IsRealValue(TxtHostPin.Text))
             lines.Add($"Client: parsrust client --host {TxtHostAddress.Text} --pin {TxtHostPin.Text}");
         CopyText(string.Join("\n", lines), "Verbindungsdaten kopiert");
     }
@@ -309,10 +427,16 @@ public sealed partial class MainPage : Page
 
     private void BtnConnect_Click(object sender, RoutedEventArgs e)
     {
+        var (relaySrv, relayCode) = GetActiveRelay();
         var host = InputHost.Text.Trim();
-        if (string.IsNullOrEmpty(host))
+        if (ToggleRelay.IsOn && (relaySrv == null || relayCode == null))
         {
-            ShowError("Host fehlt", "Bitte Host/IP eingeben oder einen Host aus der Liste wählen.");
+            ShowError("Relay unvollständig", "Bitte unter Einstellungen Relay-Server (IP:Port) und Relay-Code eintragen oder Relay deaktivieren.");
+            return;
+        }
+        if (relaySrv == null && string.IsNullOrEmpty(host))
+        {
+            ShowError("Host fehlt", "Bitte Host/IP eingeben, einen Host aus der Liste wählen oder unter Einstellungen einen Relay-Server aktivieren.");
             return;
         }
         ErrorBar.IsOpen = false;
@@ -330,14 +454,16 @@ public sealed partial class MainPage : Page
                 (int)FpsSlider.Value,
                 (int)BitrateSlider.Value,
                 ToggleAudio.IsOn,
-                ToggleProtoV2.IsOn);
+                ToggleProtoV2.IsOn,
+                relaySrv,
+                relayCode);
         }
         catch (Exception ex)
         {
             ShowError("Verbinden fehlgeschlagen", ex.Message);
             return;
         }
-        ShowViewer(host);
+        ShowViewer(relaySrv != null ? $"Relay {relaySrv} (Code {relayCode})" : host);
     }
 
     private void ShowViewer(string host)

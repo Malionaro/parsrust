@@ -53,6 +53,10 @@ pub struct ClientConfig {
     pub frame_pipe: Option<String>,
     /// Read input events as JSON lines (wire `InputEvent` format) from stdin.
     pub input_stdin: bool,
+    /// Optional relay server address (e.g. "relay.example.com:47998").
+    pub relay: Option<String>,
+    /// Numeric relay pairing code (e.g. "424242") used together with `relay`.
+    pub relay_code: Option<String>,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -70,7 +74,12 @@ fn resolve_host(host: &str) -> Result<SocketAddr> {
 
 /// Resolve the host's Noise public key for a v2 connection:
 /// explicit --host-key > known_hosts[label] > TOFU probe (prompt/expect/accept).
-fn resolve_host_key(label: &str, addr: SocketAddr, cfg: &ClientConfig) -> Result<Vec<u8>> {
+fn resolve_host_key(
+    label: &str,
+    addr: SocketAddr,
+    relay: Option<(&str, &str)>,
+    cfg: &ClientConfig,
+) -> Result<Vec<u8>> {
     use crate::net::crypto as crypto;
     if let Some(hex) = &cfg.host_key {
         let key = crypto::hex_decode(hex.trim())
@@ -84,7 +93,12 @@ fn resolve_host_key(label: &str, addr: SocketAddr, cfg: &ClientConfig) -> Result
         return Ok(key);
     }
     // TOFU probe (XX handshake against a throwaway connection).
-    let probed = crypto::probe_host_pubkey(addr, Duration::from_secs(5))?;
+    let probed = if let Some((r_addr, r_code)) = relay {
+        let stream = crate::net::relay::relay_join(r_addr, r_code, Duration::from_secs(10))?;
+        crypto::probe_host_pubkey_stream(stream, Duration::from_secs(10))?
+    } else {
+        crypto::probe_host_pubkey(addr, Duration::from_secs(5))?
+    };
     let fp = crypto::fingerprint_sha256(&probed);
     println!("Host-Key (TOFU): {fp}");
     println!("  Host-Key Hex: {}", crypto::hex_encode(&probed));
@@ -135,9 +149,20 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
     // Parsec-like start screen: in GUI mode without an explicit host (or when
     // --launcher is given) show the launcher first; the video window only
     // appears after the user picks a computer and clicks "Verbinden".
+    let relay_cfg: Option<(String, String, u32)> = match (cfg.relay.as_deref(), cfg.relay_code.as_deref()) {
+        (Some(r), Some(c)) if !r.trim().is_empty() && !c.trim().is_empty() => {
+            let code_num = crate::net::relay::parse_relay_code(c)?;
+            Some((r.trim().to_string(), c.trim().to_string(), code_num))
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("--relay und --relay-code muessen zusammen angegeben werden");
+        }
+        _ => None,
+    };
     #[cfg(windows)]
     let want_launcher = !cfg.headless
         && !cfg.no_launcher
+        && relay_cfg.is_none()
         && (cfg.launcher || (cfg.host.trim().is_empty() && !cfg.discover));
     #[cfg(not(windows))]
     let want_launcher = false;
@@ -174,7 +199,10 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
     }
     let pin = if cfg.pin.trim().is_empty() { prompt_pin() } else { cfg.pin.clone() };
     let pin_for_launch = pin.clone(); // Hello below moves `pin`
-    let host_target: String = if cfg.discover {
+    let host_target: String = if let Some((r, c, _)) = &relay_cfg {
+        println!("Relay: verbinde ueber {r} (Code {c})");
+        r.clone()
+    } else if cfg.discover {
         let found = crate::discovery::discover(Duration::from_secs(5))?;
         if found.is_empty() {
             bail!("keine ParsRust-Hosts gefunden (mDNS-Discovery, 5s Timeout)");
@@ -226,14 +254,27 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
     // WICHTIG: TOFU-Probe VOR dem Haupt-Connect — sonst blockiert der Host
     // im Accept-Peek auf der Hauptverbindung, während die Probe wartet
     // (beobachtet: 5s-Timeout). ONE MsgReader for welcome + reader thread.
+    let label = if let Some((r, c, _)) = &relay_cfg {
+        format!("relay:{r}:{c}")
+    } else {
+        host_target.clone()
+    };
     let connect_tcp = || -> Result<TcpStream> {
-        let tcp = TcpStream::connect(addr).with_context(|| format!("connect to {addr}"))?;
-        tcp.set_nodelay(true).ok();
-        tcp.set_read_timeout(Some(Duration::from_secs(40))).ok();
+        let tcp = if let Some((r, c, _)) = &relay_cfg {
+            let s = crate::net::relay::relay_join(r, c, Duration::from_secs(15))?;
+            s.set_read_timeout(Some(Duration::from_secs(40))).ok();
+            s
+        } else {
+            let s = TcpStream::connect(addr).with_context(|| format!("connect to {addr}"))?;
+            s.set_nodelay(true).ok();
+            s.set_read_timeout(Some(Duration::from_secs(40))).ok();
+            s
+        };
         Ok(tcp)
     };
     let (writer, mut reader, udp_recv) = if cfg.proto_v2 {
-        let host_key = resolve_host_key(&host_target, addr, &cfg)?;
+        let relay_pair = relay_cfg.as_ref().map(|(r, c, _)| (r.as_str(), c.as_str()));
+        let host_key = resolve_host_key(&label, addr, relay_pair, &cfg)?;
         let tcp = connect_tcp()?;
         let (w_stream, r_stream) =
             crate::net::crypto::establish_client(tcp, &host_key)?;
@@ -444,7 +485,13 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
         // TCP handshake came from — stray/spoofed LAN packets are dropped.
         let expected_ip = addr.ip();
         let sim_pct = cfg.simulate_loss_percent;
+        let relay_punch = relay_cfg.as_ref().map(|(_, _, code_num)| (addr, *code_num));
         std::thread::spawn(move || {
+            if let Some((r_addr, code_num)) = relay_punch {
+                let punch = crate::net::relay::wrap(code_num, crate::net::relay::ROLE_CLIENT, b"");
+                let _ = udp.send_to(&punch, r_addr);
+            }
+            let mut last_punch_at = Instant::now();
             let mut loss_state: u32 = 0x1234_5678;
             let mut last_feedback_at = Instant::now();
             let mut foreign_logged = false;
@@ -468,6 +515,13 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
             loop {
                 if stop2.load(Ordering::SeqCst) {
                     break;
+                }
+                if let Some((r_addr, code_num)) = relay_punch {
+                    if last_punch_at.elapsed() >= Duration::from_secs(2) {
+                        let punch = crate::net::relay::wrap(code_num, crate::net::relay::ROLE_CLIENT, b"");
+                        let _ = udp.send_to(&punch, r_addr);
+                        last_punch_at = Instant::now();
+                    }
                 }
                 match udp.recv_from(&mut buf) {
                     Ok((n, peer)) => {

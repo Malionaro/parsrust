@@ -44,6 +44,10 @@ pub struct HostConfig {
     pub proto_v2: bool,
     /// Also accept v1 cleartext clients (only together with `proto_v2`).
     pub allow_cleartext_v1: bool,
+    /// Optional relay server address (e.g. "relay.example.com:47998").
+    pub relay: Option<String>,
+    /// Numeric relay pairing code (e.g. "424242") used together with `relay`.
+    pub relay_code: Option<String>,
 }
 
 struct PinState {
@@ -232,6 +236,26 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
         println!("  WARNUNG : --auto-accept aktiv (kein Operator-Prompt, nur fuer Tests!)");
     }
     println!("  Client  : parsrust client --host {ip}:{port} --pin {initial_pin}");
+    // Optional relay server agent: keeps outbound TCP registered and routes UDP
+    // video/audio through the relay with a 12-byte header (no port forwarding).
+    let stop_relay = Arc::new(AtomicBool::new(false));
+    let _relay_agent = match (cfg.relay.as_deref(), cfg.relay_code.as_deref()) {
+        (Some(r), Some(c)) if !r.trim().is_empty() && !c.trim().is_empty() => {
+            let _ = crate::net::relay::parse_relay_code(c)?;
+            println!("  Relay   : {r} (Code {c})");
+            println!("  Client  : parsrust client --relay {r} --relay-code {c} --pin {initial_pin}");
+            Some(crate::net::relay::spawn_host_agent(
+                r.trim().to_string(),
+                c.trim().to_string(),
+                port,
+                stop_relay.clone(),
+            ))
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--relay und --relay-code muessen zusammen angegeben werden");
+        }
+        _ => None,
+    };
     if cfg.proto_v2 {
         println!("  Internet: mit Proto-v2 verschluesselt; ueber Portweiterleitung (TCP+UDP {port}) oder VPN (Tailscale/WireGuard) erreichbar.");
     } else {
@@ -415,6 +439,7 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
             }
         }
     }
+    stop_relay.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -623,7 +648,31 @@ fn handle_session(
     let bytes_sent = Arc::new(AtomicU64::new(0));
 
     let udp = bind_udp()?;
-    let udp_target = SocketAddr::new(peer.ip(), udp_port);
+    let relay_udp: Option<(SocketAddr, u32)> = match (cfg.relay.as_deref(), cfg.relay_code.as_deref()) {
+        (Some(r), Some(c)) if !r.trim().is_empty() && !c.trim().is_empty() => {
+            use std::net::ToSocketAddrs as _;
+            let code_num = crate::net::relay::parse_relay_code(c)?;
+            let raddr = r
+                .trim()
+                .to_socket_addrs()
+                .with_context(|| format!("Relay-Adresse '{r}' nicht aufloesbar"))?
+                .next()
+                .context("Relay-Adresse aufgeloest zu nichts")?;
+            Some((raddr, code_num))
+        }
+        _ => None,
+    };
+    let udp_target = relay_udp
+        .map(|(raddr, _)| raddr)
+        .unwrap_or_else(|| SocketAddr::new(peer.ip(), udp_port));
+    // Share the same UDP socket with the audio thread when relaying so the
+    // relay server sees a single (IP, port) endpoint for ROLE_HOST.
+    let udp_audio_shared = if relay_udp.is_some() {
+        Some(udp.try_clone()?)
+    } else {
+        None
+    };
+    let relay_code_num = relay_udp.map(|(_, c)| c);
     let test_pattern = cfg.test_pattern;
     let max_width = cfg.max_width;
     let capture_backend = cfg.capture.clone();
@@ -767,7 +816,14 @@ fn handle_session(
                     if i > 0 && i % 16 == 0 {
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    match udp.send_to(p, udp_target) {
+                    let wire_out;
+                    let pkt_slice: &[u8] = if let Some(code_num) = relay_code_num {
+                        wire_out = crate::net::relay::wrap(code_num, crate::net::relay::ROLE_HOST, p);
+                        &wire_out
+                    } else {
+                        p
+                    };
+                    match udp.send_to(pkt_slice, udp_target) {
                         Ok(n) => {
                             bytes2.fetch_add(n as u64, Ordering::Relaxed);
                         }
@@ -846,12 +902,15 @@ fn handle_session(
                     return;
                 }
             };
-            let udp_a = match bind_udp() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("Audio deaktiviert (UDP): {e:#}");
-                    return;
-                }
+            let udp_a = match udp_audio_shared {
+                Some(s) => s,
+                None => match bind_udp() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Audio deaktiviert (UDP): {e:#}");
+                        return;
+                    }
+                },
             };
             let start = Instant::now();
             let mut seq: u32 = 0;
@@ -893,7 +952,14 @@ fn handle_session(
                 } else {
                     pkt.encode()
                 };
-                if udp_a.send_to(&wire, udp_target).is_ok() {
+                let wire_out;
+                let pkt_slice: &[u8] = if let Some(code_num) = relay_code_num {
+                    wire_out = crate::net::relay::wrap(code_num, crate::net::relay::ROLE_HOST, &wire);
+                    &wire_out
+                } else {
+                    &wire
+                };
+                if udp_a.send_to(pkt_slice, udp_target).is_ok() {
                     sent_a.fetch_add(1, Ordering::Relaxed);
                 }
             }

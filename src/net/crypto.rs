@@ -548,7 +548,7 @@ pub fn establish_client(stream: TcpStream, host_pub: &[u8]) -> anyhow::Result<(C
     let (hs, msg1) = initiator_handshake(host_pub).context("Initiator-Handshake (Schritt 1) fehlgeschlagen")?;
     write_len_prefixed(&mut stream, &msg1).context("Handshake-Nachricht 1 schreiben fehlgeschlagen")?;
     let msg2 = read_len_prefixed(&mut stream, HANDSHAKE_BUF_LEN)
-        .context("Handshake-Nachricht 2 lesen fehlgeschlagen")?;
+        .context("Handshake-Nachricht 2 lesen fehlgeschlagen (Host antwortet evtl. ohne v2 oder falscher Port/Relay)")?;
     let state = initiator_finish(hs, &msg2).context("Initiator-Handshake (Schritt 2) fehlgeschlagen")?;
     secure_pair(stream, state)
 }
@@ -570,11 +570,18 @@ pub fn establish_responder(stream: TcpStream, host_priv: &[u8]) -> anyhow::Resul
 /// schreiben und per XX-Handshake den Static-Public-Key des Hosts
 /// (32 Byte) erfragen.
 pub fn probe_host_pubkey(addr: SocketAddr, timeout: Duration) -> anyhow::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let stream = TcpStream::connect_timeout(&addr, timeout)
         .with_context(|| format!("Probe: Verbindungsaufbau zu {addr} fehlgeschlagen"))?;
     stream
         .set_nodelay(true)
         .context("Probe: set_nodelay fehlgeschlagen")?;
+    probe_host_pubkey_stream(stream, timeout)
+}
+
+/// Same XX probe over an already-connected stream (e.g. a relay-spliced
+/// connection, where dialing the relay address directly would not reach
+/// the host).
+pub fn probe_host_pubkey_stream(mut stream: TcpStream, timeout: Duration) -> anyhow::Result<Vec<u8>> {
     stream
         .set_read_timeout(Some(timeout))
         .context("Probe: set_read_timeout fehlgeschlagen")?;

@@ -95,6 +95,10 @@
                                          PlaceholderText="192.168.1.42:47990" />
                                 <PasswordBox x:Name="InputPin" Header="PIN"
                                              PlaceholderText="PIN vom Host" />
+                                <TextBlock x:Name="TxtRelayHint" Visibility="Collapsed"
+                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                           TextWrapping="Wrap" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="BtnConnect" Content="Verbinden"
                                             Style="{StaticResource AccentButtonStyle}"
@@ -174,6 +178,25 @@
                                 <Button Content="Zurück zu Computers" Click="BtnBack_Click" Margin="0,6,0,0" />
                             </StackPanel>
                         </Border>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="Relay-Server (Internet)" Style="{StaticResource SectionTitleStyle}" />
+                                <ToggleSwitch x:Name="ToggleRelay" Header="Über Relay-Server verbinden"
+                                              IsOn="False" OffContent="Aus" OnContent="An"
+                                              Toggled="RelaySetting_Changed" />
+                                <TextBox x:Name="InputRelayServer" Header="Relay-Server (IP:Port oder Domain:Port)"
+                                         PlaceholderText="z.B. 203.0.113.10:47998"
+                                         TextChanged="RelayText_Changed" />
+                                <TextBox x:Name="InputRelayCode" Header="Relay-Code (Zahl)"
+                                         PlaceholderText="z.B. 424242"
+                                         TextChanged="RelayText_Changed" />
+                                <TextBlock Text="Für Verbindungen über das Internet ohne Portfreigabe. Der Relay-Server läuft auf Windows oder Linux mit: parsrust relay --listen 0.0.0.0:47998"
+                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
 
                     <!-- ============================= HOST ============================= -->
@@ -205,6 +228,7 @@
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
                                     <TextBlock Text="Adresse" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
                                     <TextBlock x:Name="TxtHostAddress" Grid.Column="1" Text="—" VerticalAlignment="Center" />
@@ -223,6 +247,12 @@
                                     <TextBlock x:Name="TxtHostInternet" Grid.Row="2" Grid.Column="1" Text="—" TextWrapping="Wrap" VerticalAlignment="Center" />
                                     <Button x:Name="BtnCopyInternet" Grid.Row="2" Grid.Column="2" IsEnabled="False" Padding="8,2"
                                             ToolTipService.ToolTip="Internet-Adresse kopieren" Click="BtnCopyInternet_Click">
+                                        <FontIcon Glyph="&#xE8C8;" FontSize="12" />
+                                    </Button>
+                                    <TextBlock Grid.Row="3" Text="Relay" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtHostRelay" Grid.Row="3" Grid.Column="1" Text="—" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    <Button x:Name="BtnCopyRelay" Grid.Row="3" Grid.Column="2" IsEnabled="False" Padding="8,2"
+                                            ToolTipService.ToolTip="Relay-Adresse kopieren" Click="BtnCopyRelay_Click">
                                         <FontIcon Glyph="&#xE8C8;" FontSize="12" />
                                     </Button>
                                 </Grid>
