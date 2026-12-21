@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ParsRust"
+           Manufacturer="ParsRust"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="7B6C1D42-8F3A-4C91-A2E5-6D10B9F4C281"
+           Scope="perMachine"
+           Language="1031"
+           Codepage="1252">
+
+    <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von ParsRust ist bereits installiert." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.SourceDir)\Assets\AppIcon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Malionaro/parsrust" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ParsRust" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="ParsRust" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.SourceDir)\**">
+        <Exclude Files="$(var.SourceDir)\ParsRustUI.exe" />
+      </Files>
+      <Component Id="MainExecutable" Guid="D1A3B4C5-6E7F-4890-9A1B-2C3D4E5F6071">
+        <File Id="ParsRustUI.exe" Source="$(var.SourceDir)\ParsRustUI.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ApplicationProgramsFolder"
+                    Name="ParsRust"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="AppIcon.ico"
+                    Advertise="no" />
+          <Shortcut Id="DesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="ParsRust"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="AppIcon.ico"
+                    Advertise="no" />
+        </File>
+        <RemoveFolder Id="RemoveApplicationProgramsFolder"
+                      Directory="ApplicationProgramsFolder"
+                      On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="ParsRust" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+  </Package>
+</Wix>

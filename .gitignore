@@ -12,3 +12,4 @@ Thumbs.db
 ui-winui/bin/
 ui-winui/obj/
 ui-c/*.exe
+dist/
