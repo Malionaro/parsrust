@@ -23,6 +23,9 @@ opus = "0.4"
 mdns-sd = "0.23"
 base64 = "0.22"
 raw-window-handle = "0.6"
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
+snow = "0.10"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"

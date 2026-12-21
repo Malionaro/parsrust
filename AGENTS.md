@@ -1,0 +1,92 @@
+# AGENTS.md — Arbeitsstand & Aufgabensplit für ParsRust
+
+Dieses Dokument ist das persistente Gedächtnis für laufende Arbeiten:
+Was ist fertig, was läuft bei welchem Subagenten, was sind die nächsten
+Schritte. Immer aktuell halten (bei jedem Issue-Abschluss mitpflegen).
+
+## Projekt in einem Satz
+
+ParsRust (privates GitHub-Repo `Malionaro/parsrust`) ist eine
+Open-Source-Parsec-Alternative in reinem Rust: Host captured den Bildschirm
+(scrap/DXGI), encodiert H.264 (openh264/NVENC) + Opus-Audio, streamt per
+UDP an den Client; der Client zeigt ein winit-Fenster (Video + Todo-Sidebar),
+dekodiert, spielt Audio ab und schickt Maus/Tastatur/Gamepad-Eingaben zurück.
+
+## Bauen, Testen, Starten
+
+```sh
+cargo build --release        # Binary: <CARGO_TARGET_DIR>/release/parsrust.exe
+cargo test                   # Unit- + Regressionstests (tests/regression.rs)
+cargo run --release -- selftest
+powershell -File scripts/test-loopback.ps1      # Video+Audio E2E (Testmuster)
+powershell -File scripts/test-loss-recovery.ps1 # 15% Verlust + adaptive Bitrate
+powershell -File scripts/test-scrap-idle.ps1    # Changed-only vs. Polling
+powershell -File scripts/test-discovery.ps1     # mDNS --discover E2E
+powershell -File scripts/test-nvenc.ps1         # NVENC E2E (GTX 1660)
+powershell -File scripts/launch-demo.ps1        # sichtbare Demo (Host+GUI+Todo)
+python scripts/control-test.py                  # Steuerung + Cursor-Sync E2E
+python scripts/test-native-sidebar.py           # Klick auf native Checkbox (braucht --native-sidebar-Client)
+cargo run --bin native_ui_spike                 # Native-Win32-UI-Spike (isoliert)
+```
+
+## Ordnerstruktur (seit Structure-Commit)
+
+```
+src/
+  main.rs            CLI (clap): host|client|todo|selftest
+  lib.rs             Modulkarte + Crate-Root-Re-Exports (crate::protocol etc. funktionieren weiter)
+  net/    protocol.rs (TCP-JSON-Lines + UDP PSR1/PSA1, FEC-Reassembler), discovery.rs (mDNS)
+  media/  capture.rs (scrap/xcap/Testmuster), codec.rs (openh264+NVENC), audio.rs (WASAPI/Opus/Ton), cursor.rs (Win32-Sampling)
+  app/    host.rs, client.rs, input_host.rs, todo.rs, selftest.rs
+  ui/     display.rs (winit-Fenster, Sidebar, Cursor-Anwendung), minifont.rs (3x5-Font)
+  bin/native_ui_spike.rs   isolierter Native-Win32-Spike (Experiment, nicht Produktcode)
+tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
+```
+
+## Issue-Status (Stand: #10 zu, #9 zu, #7 zu, #6 zu, #5 zu, #4 zu, #3 zu, #1 zu*)
+
+| # | Thema | Zustand |
+|---|-------|---------|
+| 1 | PIN-Härtung | **Minimalpaket fertig** (CSPRNG, Lockout 60 s, Rotation, Client-UDP-IP-Pinning). HMAC bewusst nicht portiert → ersetzt durch #2. |
+| 2 | TLS/DTLS v2 | **Offen.** Design fertig (Noise_IK, snow 0.10, StatelessTransport für UDP, TOFU/known_hosts, PSR2-Header40+seq, Replay-Fenster). Umsetzung in Phasen geplant, s. u. |
+| 3 | Audio Opus | Fertig (WASAPI-Loopback, GUI-Wiedergabe, Stille-Keepalive). |
+| 4 | HW-Encoding | Fertig für NVENC (`rusty_nvenc =0.7.0`, P3/ULL/VBV=1, reconfigure). AMF/QSV offen als Folge. |
+| 5 | scrap-Capture | Fertig (Changed-only, Recreate, Idle-Nachweis). |
+| 6 | Adaptive Bitrate + FEC | Fertig (Feedback-Loop, XOR-Parity, `--simulate-loss`). |
+| 7 | Relative Maus | Fertig (ScrollLock-Toggle, DeviceEvent-Deltas, exakt (150,80) gemessen). |
+| 8 | Gamepad ViGEm | **Offen — braucht Nutzer-Entscheidung** (Kernel-Treiber ViGEmBus 1.22.0 installieren? Admin). Code-Pfad (gilrs→XInput-Report→PadSink) kann ohne Treiber gebaut/getestet werden (Mock-Sink); echter Pad-Nachweis braucht Treiber + physisches Pad. |
+| 9 | Cursor-Sync | Fertig (Win32-Sampling 50 ms, Custom-Bitmap, Sidebar-Override). |
+| 10 | mDNS-Discovery | Fertig (`_parsrust._tcp`, ohne Secrets, `--discover`). |
+
+## Laufende Subagenten-Arbeiten (Split nach Dateien, nie zwei an derselben Datei)
+
+- **UI-Integration (laufend)**: native Sidebar in echten Client (`src/ui/native_controls.rs` neu + Eingriffe in `display.rs`, `app/client.rs`, `main.rs`), hinter `--native-sidebar` (Default aus, Mini-Font-Fallback bleibt). Klick-Test liegt in `scripts/test-native-sidebar.py`.
+- **Gamepad-Modul (neu gestartet)**: `src/media/gamepad.rs` (gilrs-Polling, XInput-Report-Mapping, PadSink-Trait + Mock) + `InputEvent::Gamepad`-Variante in `net/protocol.rs`. Verdrahtung in host/client folgt erst nach UI-Agent (Dateikonflikt vermeiden).
+- **Krypto-Spike (neu gestartet)**: `src/net/crypto.rs` nur In-Memory-Tests (Noise-IK-Roundtrip, falscher Key, Tamper), noch keine Verdrahtung in host/client.
+
+## Arbeitsregeln für Subagents (nicht vergessen!)
+
+1. **Immer in Subagents splitten** (max. 3 parallel), Dateien disjunkt zuteilen, jeder Agent nur seine Dateien.
+2. **Advisor früh einbeziehen** (bestehende Advisor-Session weiterverwenden) und am Ende auditieren lassen.
+3. **Jeder gefundene Fehler = Regressionstest** in `tests/regression.rs` (mit „Error:"-Kommentar) oder im Modul, bevor er als gefixt gilt.
+4. Nach jedem Feature: Tests + passende E2E-Skripte laufen lassen, Evidence (Zahlen/Zeilen) im Issue-Kommentar festhalten, Issue schließen (oder Kommentar bei Teilstand).
+5. Diese Datei (`AGENTS.md`) + `TODO.md` bei jedem Abschluss mitpflegen.
+6. Cargo.toml-Ergänzungen nur durch Hauptagent (verhindert Merge-Konflikte zwischen Agenten).
+
+## Bekannte Fallstricke (gesammelte Fehler-Historie)
+
+- Windows: akzeptierte Sockets erben den Nonblocking-Modus des Listeners → explizit `set_nonblocking(false)`.
+- `wait_for_event` (wasapi) ist Millisekunden, nicht Mikrosekunden.
+- Späte Parity-Pakete erzeugten Ghost-Partials, deren Expiry das Keyframe-Gate schloss → Pakete für `frame_id <= latest_completed` droppen.
+- Parity-Zuerst-Einträge tragen die Gruppen- statt Frame-Größe → beim ersten Datenpaket resizen, Recovery nur für daten-gesizte Partials.
+- NVENC P1 ohne VBV-Cap machte 40–80-KB-Frames → Burst-Verluste; P3 + VBV = 1 Frame.
+- `DrawIconEx` braucht das DIBSection per `SelectObject` im DC, sonst bleibt das Cursor-Bitmap leer (Distinct-Colors=1 im Test).
+- Cursor: `(0,0,0,255)`-Alpha-Fix nur wenn das ganze Bitmap Alpha 0 hat.
+- Selbst gezeichnete UI (Mini-Font) vs. native Controls: Fokus/DPI/Resize-Fallstricke s. Advisor-Plan in `docs/ARCHITECTURE.md`.
+
+## Nächste Schritte (nach laufenden Agents)
+
+1. UI-Agent integrieren: `cargo test` + Build, Demo mit `--native-sidebar` starten, `scripts/test-native-sidebar.py` laufen lassen, Commit/Push, falls gut: Default prüfen.
+2. Gamepad-Modul verdrahten (host PadSink + client Polling-Thread) — **vorher Nutzer-Entscheidung zu ViGEm-Treiber einholen** (s. #8).
+3. TLS Phase 1 (Noise-TCP, flag-gated `--proto-v2`), dann Phase 2 (UDP PSR2/PSA2 + Replay-Fenster) — Design liegt im Krypto-Spike-Ergebnis.
+4. #4-Folge: AMF/QSV hinter derselben Fassade, Zero-Copy-D3D11 optional.
