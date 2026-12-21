@@ -48,7 +48,7 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 | # | Thema | Zustand |
 |---|-------|---------|
 | 1 | PIN-Härtung | **Minimalpaket fertig** (CSPRNG, Lockout 60 s, Rotation, Client-UDP-IP-Pinning). HMAC bewusst nicht portiert → ersetzt durch #2. |
-| 2 | TLS/DTLS v2 | **Phase 1+2 fertig (opt-in `--proto-v2`)**: Noise-IK TCP + UDP (PSR2/PSA2, Replay-Fenster), Host-Key-Persistenz, TOFU/known_hosts, Secure-Loopback-E2E OK. Default bleibt v1; Default-Flip ist offener Folgeschritt. |
+| 2 | TLS/DTLS v2 | **Phase 1+2 fertig (Default, --no-proto-v2 zum Abschalten)**: Noise-IK TCP + UDP (PSR2/PSA2, Replay-Fenster), Host-Key-Persistenz, TOFU/known_hosts, Secure-Loopback-E2E OK. Default ist v2 (Opt-out --no-proto-v2). |
 | 3 | Audio Opus | Fertig (WASAPI-Loopback, GUI-Wiedergabe, Stille-Keepalive). |
 | 4 | HW-Encoding | Fertig für NVENC (`rusty_nvenc =0.7.0`, P3/ULL/VBV=1, reconfigure). AMF/QSV offen als Folge. |
 | 5 | scrap-Capture | Fertig (Changed-only, Recreate, Idle-Nachweis). |
@@ -88,5 +88,5 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 
 1. ~~UI-Agent integrieren~~ (erledigt: Klick-Test OK, native Sidebar läuft in der Demo).
 2. Gamepad-Modul verdrahten (host PadSink + client Polling-Thread) — **vorher Nutzer-Entscheidung zu ViGEm-Treiber einholen** (s. #8).
-3. ~~TLS Phase 1+2~~ (erledigt, opt-in `--proto-v2`: TCP Noise-IK + UDP PSR2/PSA2 mit Replay-Fenster, Secure-Loopback-E2E OK). Offen nur noch: Default-Flip auf v2 (Nutzerentscheidung) + WDP-ACL-Härtung der Key-Dateien.
+3. ~~TLS Phase 1+2~~ (erledigt, Default v2: TCP Noise-IK + UDP PSR2/PSA2 mit Replay-Fenster, Secure-Loopback-E2E OK). Offen nur noch: WDP-ACL-Härtung der Key-Dateien.
 4. #4-Folge: AMF/QSV hinter derselben Fassade, Zero-Copy-D3D11 optional.

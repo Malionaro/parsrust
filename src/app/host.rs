@@ -252,8 +252,9 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
                 if cfg.proto_v2 {
                     // Short peek timeout: the accept loop must never stall
                     // for long on an idle pre-connection (clients send their
-                    // first byte immediately after connecting).
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    // first byte immediately after connecting). 2s instead of
+                    // 500ms: first-launch AV scans can delay the client.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut b = [0u8; 1];
                     match stream.peek(&mut b) {
                         Ok(n) if n > 0 && b[0] == b'X' => {

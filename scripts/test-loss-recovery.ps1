@@ -43,7 +43,7 @@ Start-Sleep -Seconds 2
 
 Write-Host "Running headless client with $LossPercent% simulated packet loss for 8s..."
 & $Exe client --host "127.0.0.1:$Port" --pin 123456 --headless --fps 15 --seconds 8 `
-    --simulate-loss $LossPercent --save-frame $png --no-audio *>&1 |
+    --simulate-loss $LossPercent --save-frame $png --no-audio --accept-host-key *>&1 |
     Tee-Object -FilePath (Join-Path $logDir "client.log")
 $clientExit = $LASTEXITCODE
 

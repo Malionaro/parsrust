@@ -195,7 +195,7 @@ ParsRust/
 
 - **Unverschlüsselt (v1-Default).** Bildschirminhalt, Eingaben und PIN sind im Klartext
   lesbar. Nur im vertrauten LAN/Loopback nutzen, **kein Port-Forwarding**.
-- **Protokoll v2 (opt-in, `--proto-v2` beidseitig)**: Noise-IK-verschlüsseltes
+- **Protokoll v2 (Default, `--no-proto-v2` schaltet ab)**: Noise-IK-verschlüsseltes
   TCP + UDP (PSR2/PSA2, Replay-Schutz). Host-Key wird persistiert
   (`%APPDATA%\ParsRust\host.key`, Fingerprint im Host-Log), der Client lernt
   den Host per TOFU/`known_hosts` oder pinnt ihn mit `--host-key`.

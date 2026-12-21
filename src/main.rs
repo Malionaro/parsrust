@@ -57,9 +57,12 @@ enum Command {
         /// Encoder-Backend: auto (NVENC mit Software-Fallback), nvenc, openh264
         #[arg(long, default_value = "auto")]
         encoder: String,
-        /// Noise-IK-verschlüsseltes Protokoll v2 (TCP); Host-Key wird in %APPDATA%\ParsRust\host.key persistiert
+        /// Noise-IK-verschlüsseltes Protokoll v2 (Standard: an); Host-Key wird in %APPDATA%\ParsRust\host.key persistiert
         #[arg(long)]
         proto_v2: bool,
+        /// Protokoll v2 deaktivieren (v1-Klartext, nur vertrautes LAN)
+        #[arg(long = "no-proto-v2")]
+        no_proto_v2: bool,
         /// v1-Klartext-Clients zusätzlich akzeptieren (nur Tests/LAN)
         #[arg(long)]
         allow_cleartext_v1: bool,
@@ -105,9 +108,12 @@ enum Command {
         /// Native Win32-Sidebar (Checkboxen/Labels) statt Mini-Font-Sidebar
         #[arg(long)]
         native_sidebar: bool,
-        /// Noise-IK-verschlüsseltes Protokoll v2 (TCP)
+        /// Noise-IK-verschlüsseltes Protokoll v2 (Standard: an)
         #[arg(long)]
         proto_v2: bool,
+        /// Protokoll v2 deaktivieren (v1-Klartext, nur vertrautes LAN)
+        #[arg(long = "no-proto-v2")]
+        no_proto_v2: bool,
         /// Host-Public-Key Hex (64 Zeichen) pinnen
         #[arg(long)]
         host_key: Option<String>,
@@ -134,7 +140,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, allow_cleartext_v1, gamepad } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -149,12 +155,12 @@ fn main() {
                 discovery: !no_discovery,
                 pin_lockout_secs,
                 encoder,
-                proto_v2,
+                proto_v2: proto_v2 || !no_proto_v2,
                 allow_cleartext_v1,
                 gamepad,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -168,7 +174,7 @@ fn main() {
                 simulate_loss_percent: simulate_loss.min(90),
                 discover,
                 native_sidebar,
-                proto_v2,
+                proto_v2: proto_v2 || !no_proto_v2,
                 host_key,
                 expect_fingerprint,
                 accept_host_key,

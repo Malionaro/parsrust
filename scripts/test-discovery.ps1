@@ -37,7 +37,7 @@ $hostProc = Start-Process -FilePath $Exe `
 Start-Sleep -Seconds 2
 
 Write-Host "Running discovering headless client (no --host)..."
-& $Exe client --discover --pin $Pin --headless --fps 15 --seconds 5 --save-frame $png --no-audio *>&1 |
+& $Exe client --discover --pin $Pin --headless --fps 15 --seconds 5 --save-frame $png --no-audio --accept-host-key *>&1 |
     Tee-Object -FilePath (Join-Path $logDir "client.log")
 $clientExit = $LASTEXITCODE
 

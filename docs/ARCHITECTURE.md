@@ -61,7 +61,7 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
   scrap sendet nur Änderungen (hier 48 Frames/6 s bei animiertem Desktop),
   xcap pollt voll (95 Frames), CPU 8,3 % vs. 36,2 % eines Kerns (s. Issue #5).
 
-## Protokoll v2 (Noise-IK, opt-in `--proto-v2`)
+## Protokoll v2 (Noise-IK, Default)
 
 - **Modus-Byte** als erstes TCP-Byte: `I` = IK-Session, `X` = XX-TOFU-Probe
   (liefert nur den Host-Public-Key, kein Busy, kein PIN), `{` = v1-JSON.
@@ -84,7 +84,7 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
   (TOFU-Store, atomar) > XX-Probe mit Prompt/`--expect-fingerprint`/`--accept-host-key`.
 - **Fallstricke**: Nagle vs. delayed ACK (Probe-Handshake hing 5 s) →
   `TCP_NODELAY` auf Probe-/Accept-Sockets + ein zusammenhängender Write
-  fürs Längen-Framing. Default bleibt v1; `--allow-cleartext-v1` (Host)
+  fürs Längen-Framing. Default ist v2; `--allow-cleartext-v1` (Host)
   akzeptiert zusätzlich v1-Clients auf derselben Listening-Socket.
 
 ## Protokoll v1

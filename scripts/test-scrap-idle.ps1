@@ -43,7 +43,7 @@ function Measure-Backend([string]$Backend, [int]$Port) {
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
     Start-Sleep -Seconds 2
     $cpu0 = (Get-Process -Id $hostProc.Id).CPU
-    & $Exe client --host "127.0.0.1:$Port" --pin $pin --headless --fps $Fps --seconds $Seconds --no-audio *>&1 |
+    & $Exe client --host "127.0.0.1:$Port" --pin $pin --headless --fps $Fps --seconds $Seconds --no-audio --accept-host-key *>&1 |
         Tee-Object -FilePath (Join-Path $logDir "$Backend-client.log") | Out-Null
     $clientExit = $LASTEXITCODE
     $cpu1 = (Get-Process -Id $hostProc.Id -ErrorAction SilentlyContinue).CPU

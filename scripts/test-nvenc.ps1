@@ -35,7 +35,7 @@ $hostProc = Start-Process -FilePath $Exe `
     -PassThru -NoNewWindow
 Start-Sleep -Seconds 2
 
-& $Exe client --host "127.0.0.1:$Port" --pin 123456 --headless --fps 30 --seconds 6 --save-frame $png --no-audio *>&1 |
+& $Exe client --host "127.0.0.1:$Port" --pin 123456 --headless --fps 30 --seconds 6 --save-frame $png --no-audio --accept-host-key *>&1 |
     Tee-Object -FilePath (Join-Path $logDir "client.log")
 $clientExit = $LASTEXITCODE
 

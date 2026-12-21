@@ -42,7 +42,7 @@ $hostProc = Start-Process -FilePath $Exe `
 Start-Sleep -Seconds 2
 
 Write-Host "Running headless client for 6s..."
-& $Exe client --host "127.0.0.1:$Port" --pin $Pin --headless --fps 15 --seconds 6 --save-frame $png *>&1 |
+& $Exe client --host "127.0.0.1:$Port" --pin $Pin --headless --fps 15 --seconds 6 --save-frame $png --accept-host-key *>&1 |
     Tee-Object -FilePath (Join-Path $logDir "client.log")
 $clientExit = $LASTEXITCODE
 
