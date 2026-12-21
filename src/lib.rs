@@ -18,6 +18,6 @@ pub mod net;
 pub mod ui;
 
 pub use app::{client, host, input_host, selftest, todo};
-pub use media::{audio, capture, codec, cursor};
+pub use media::{audio, capture, codec, cursor, gamepad};
 pub use net::{discovery, protocol};
 pub use ui::{display, minifont};

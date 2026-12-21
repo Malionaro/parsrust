@@ -134,6 +134,16 @@ pub enum InputEvent {
     MouseLeave,
     Key { key: RemoteKey, pressed: bool },
     ReleaseAll,
+    /// Virtual gamepad state (Issue #8), XUSB layout (see `media::gamepad`).
+    Gamepad {
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    },
 }
 
 pub fn write_msg(w: &mut TcpStream, msg: &ControlMsg) -> std::io::Result<()> {
@@ -942,5 +952,29 @@ mod tests {
         }
         let partial = r.partials.get(&1).expect("partial must exist");
         assert!(partial.parity.len() <= cap);
+    }
+
+    #[test]
+    fn gamepad_input_event_serde_roundtrip() {
+        let ev = InputEvent::Gamepad {
+            buttons: 0xF7FF,
+            left_trigger: 128,
+            right_trigger: 255,
+            thumb_lx: -32768,
+            thumb_ly: 32767,
+            thumb_rx: 16384,
+            thumb_ry: -16384,
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["kind"], "gamepad");
+        assert_eq!(v["buttons"], 0xF7FF);
+        assert_eq!(v["left_trigger"], 128);
+        assert_eq!(v["right_trigger"], 255);
+        assert_eq!(v["thumb_lx"], -32768);
+        assert_eq!(v["thumb_ly"], 32767);
+        assert_eq!(v["thumb_rx"], 16384);
+        assert_eq!(v["thumb_ry"], -16384);
+        let back: InputEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(back, ev);
     }
 }

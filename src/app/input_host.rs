@@ -13,6 +13,7 @@ pub struct HostInput {
     screen_h: i32,
     pressed_keys: HashSet<RemoteKey>,
     pressed_buttons: HashSet<MouseBtn>,
+    pad_sink: Option<Box<dyn crate::media::gamepad::PadSink>>,
 }
 
 impl HostInput {
@@ -29,7 +30,13 @@ impl HostInput {
             screen_h: screen_h as i32,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            pad_sink: None,
         })
+    }
+
+    /// Install the gamepad sink (Issue #8 wiring; None = ignore pad events).
+    pub fn set_pad_sink(&mut self, sink: Box<dyn crate::media::gamepad::PadSink>) {
+        self.pad_sink = Some(sink);
     }
 
     pub fn apply(&mut self, ev: &InputEvent) {
@@ -90,6 +97,30 @@ impl HostInput {
                     self.pressed_keys.insert(key);
                 } else {
                     self.pressed_keys.remove(&key);
+                }
+            }
+            InputEvent::Gamepad {
+                buttons,
+                left_trigger,
+                right_trigger,
+                thumb_lx,
+                thumb_ly,
+                thumb_rx,
+                thumb_ry,
+            } => {
+                if let Some(sink) = self.pad_sink.as_mut() {
+                    let state = crate::media::gamepad::GamepadState {
+                        buttons,
+                        left_trigger,
+                        right_trigger,
+                        thumb_lx,
+                        thumb_ly,
+                        thumb_rx,
+                        thumb_ry,
+                    };
+                    if let Err(e) = sink.update(&state) {
+                        eprintln!("Gamepad-Sink Fehler: {e:#}");
+                    }
                 }
             }
             InputEvent::MouseLeave => self.release_buttons(),
