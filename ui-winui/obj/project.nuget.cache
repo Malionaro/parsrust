@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "dgSpecHash": "l9XOTsc/e6M=",
+  "success": true,
+  "projectFilePath": "E:\\VS\\Parsrust\\ui-winui\\ParsRust.WinUI.csproj",
+  "expectedPackageFiles": [
+    "E:\\DevCaches\\nuget\\microsoft.web.webview2\\1.0.3719.77\\microsoft.web.webview2.1.0.3719.77.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windows.ai.machinelearning\\2.1.70\\microsoft.windows.ai.machinelearning.2.1.70.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windows.sdk.buildtools\\10.0.28000.2270\\microsoft.windows.sdk.buildtools.10.0.28000.2270.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windows.sdk.buildtools.msix\\1.7.251221100\\microsoft.windows.sdk.buildtools.msix.1.7.251221100.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windows.sdk.buildtools.winapp\\0.4.0\\microsoft.windows.sdk.buildtools.winapp.0.4.0.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk\\2.2.0\\microsoft.windowsappsdk.2.2.0.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.ai\\2.2.3\\microsoft.windowsappsdk.ai.2.2.3.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.base\\2.0.4\\microsoft.windowsappsdk.base.2.0.4.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.dwrite\\2.1.0\\microsoft.windowsappsdk.dwrite.2.1.0.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.foundation\\2.1.0\\microsoft.windowsappsdk.foundation.2.1.0.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.interactiveexperiences\\2.0.15\\microsoft.windowsappsdk.interactiveexperiences.2.0.15.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.ml\\2.1.70\\microsoft.windowsappsdk.ml.2.1.70.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.runtime\\2.2.0\\microsoft.windowsappsdk.runtime.2.2.0.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.widgets\\2.0.5\\microsoft.windowsappsdk.widgets.2.0.5.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windowsappsdk.winui\\2.2.1\\microsoft.windowsappsdk.winui.2.2.1.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\system.numerics.tensors\\9.0.0\\system.numerics.tensors.9.0.0.nupkg.sha512",
+    "E:\\DevCaches\\nuget\\microsoft.windows.sdk.net.ref\\10.0.26100.87\\microsoft.windows.sdk.net.ref.10.0.26100.87.nupkg.sha512"
+  ],
+  "logs": []
+}

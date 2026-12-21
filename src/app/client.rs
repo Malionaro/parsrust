@@ -48,6 +48,11 @@ pub struct ClientConfig {
     pub launcher: bool,
     /// Never show the launcher — connect directly (scripts/demos/reconnect).
     pub no_launcher: bool,
+    /// Write decoded frames to a named pipe for an external UI (C# front-end).
+    /// Implies headless transport (no winit window owned by this process).
+    pub frame_pipe: Option<String>,
+    /// Read input events as JSON lines (wire `InputEvent` format) from stdin.
+    pub input_stdin: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -122,6 +127,11 @@ fn prompt_pin() -> String {
 }
 
 pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
+    // External-UI mode (C# front-end): frames go to a named pipe and input
+    // arrives on stdin, so this process must not open its own window.
+    if cfg.frame_pipe.is_some() {
+        cfg.headless = true;
+    }
     // Parsec-like start screen: in GUI mode without an explicit host (or when
     // --launcher is given) show the launcher first; the video window only
     // appears after the user picks a computer and clicks "Verbinden".
@@ -275,7 +285,43 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
 
     let stats = Arc::new(ClientStats::default());
     let latest: Arc<Mutex<Option<crate::capture::RawFrame>>> = Arc::new(Mutex::new(None));
+    let frame_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+
+    // External UI (C#): pump decoded frames to a named pipe, and accept
+    // input events as JSON lines on stdin (same format as the wire).
+    if let Some(pipe_name) = &cfg.frame_pipe {
+        let latest_p = latest.clone();
+        let seq_p = frame_seq.clone();
+        let stop_p = stop.clone();
+        let name_p = pipe_name.clone();
+        std::thread::spawn(move || crate::framepipe::serve_frames(&name_p, latest_p, seq_p, stop_p));
+    }
+    if cfg.input_stdin {
+        let writer_in = writer.clone();
+        let stop_in = stop.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<crate::protocol::InputEvent>(trimmed) {
+                    if let Ok(mut w) = writer_in.lock() {
+                        let _ = write_msg(&mut *w, &ControlMsg::Input { event });
+                    }
+                }
+            }
+            // UI stdin closed = UI gone: end the session cleanly.
+            stop_in.store(true, Ordering::SeqCst);
+        });
+    }
 
     // TCP reader thread: host stats + disconnect detection.
     {
@@ -388,6 +434,7 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
     {
         let stats2 = stats.clone();
         let latest2 = latest.clone();
+        let frame_seq2 = frame_seq.clone();
         let stop2 = stop.clone();
         let writer2 = writer.clone();
         let proxy2 = proxy.clone();
@@ -538,6 +585,7 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                                 stats2.dropped.store(reassembler.dropped_frames, Ordering::Relaxed);
                                 if let Some(frame) = decoder.decode(&done.data) {
                                     *latest2.lock().unwrap() = Some(frame);
+                                    frame_seq2.fetch_add(1, Ordering::Relaxed);
                                     stats2.frames_decoded.fetch_add(1, Ordering::Relaxed);
                                     last_video_ts = Some(done.timestamp_ms);
                                     last_video_arrival = Some(Instant::now());
@@ -605,7 +653,9 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
             if stop.load(Ordering::SeqCst) && stats.frames_decoded.load(Ordering::Relaxed) > 0 {
                 // Host went away after delivering frames: clean test exit.
                 // (If stop was set by the reader thread EOF after --seconds host exit.)
-                if deadline.is_some() {
+                // External-UI mode (frame pipe): stdin EOF sets `stop` and the
+                // session should end even without a --seconds deadline.
+                if deadline.is_some() || cfg.frame_pipe.is_some() {
                     break;
                 }
             }

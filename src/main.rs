@@ -133,6 +133,18 @@ enum Command {
         /// Startbildschirm ueberspringen, direkt verbinden (Demos/Skripte)
         #[arg(long = "no-launcher")]
         no_launcher: bool,
+        /// Decodierte Frames an eine Windows Named Pipe schreiben (externe UI, z.B. C#)
+        #[arg(long = "frame-pipe")]
+        frame_pipe: Option<String>,
+        /// Eingaben als JSON-Zeilen (InputEvent-Wireformat) von stdin lesen (externe UI)
+        #[arg(long = "input-stdin")]
+        input_stdin: bool,
+    },
+    /// Hosts per mDNS suchen und als JSON ausgeben (fuer externe UIs, z.B. C#)
+    DiscoverJson {
+        /// Suchdauer in Millisekunden
+        #[arg(long = "timeout-ms", default_value_t = 4000)]
+        timeout_ms: u64,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -168,6 +180,8 @@ fn main() {
             gamepad: false,
             launcher: true,
             no_launcher: false,
+            frame_pipe: None,
+            input_stdin: false,
         }),
         Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad }) => {
             parsrust::host::run_host(parsrust::host::HostConfig {
@@ -189,7 +203,7 @@ fn main() {
                 gamepad,
             })
         }
-        Some(Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad, launcher, no_launcher }) => {
+        Some(Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad, launcher, no_launcher, frame_pipe, input_stdin }) => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -210,7 +224,24 @@ fn main() {
                 gamepad,
                 launcher,
                 no_launcher,
+                frame_pipe,
+                input_stdin,
             })
+        }
+        Some(Command::DiscoverJson { timeout_ms }) => {
+            let found = parsrust::discovery::discover(std::time::Duration::from_millis(timeout_ms))
+                .unwrap_or_default();
+            let arr: Vec<serde_json::Value> = found
+                .iter()
+                .map(|h| {
+                    serde_json::json!({
+                        "instance": h.instance,
+                        "addr": h.addr.to_string(),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()));
+            Ok(())
         }
         Some(Command::Todo { file }) => parsrust::todo::run_todo(file.as_deref()),
         Some(Command::Selftest) => parsrust::selftest::run(),

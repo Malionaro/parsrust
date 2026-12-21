@@ -1,0 +1,333 @@
+using System.Globalization;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
+using Windows.System;
+
+namespace ParsRustUI;
+
+public sealed partial class MainPage : Page
+{
+    private BackendSession? _session;
+    private SoftwareBitmapSource? _sbs;
+    private int _fw, _fh;
+    private bool _inViewer;
+    private float _lastNx = -1, _lastNy = -1;
+
+    public MainPage()
+    {
+        InitializeComponent();
+        Loaded += MainPage_Loaded;
+        Unloaded += (_, _) => { _session?.Dispose(); _session = null; };
+    }
+
+    private async void MainPage_Loaded(object sender, RoutedEventArgs e)
+    {
+        await RefreshHostsAsync();
+    }
+
+    private async Task RefreshHostsAsync()
+    {
+        TxtStatus.Text = "Suche Hosts im LAN …";
+        try
+        {
+            var hosts = await BackendSession.DiscoverAsync();
+            HostList.ItemsSource = hosts;
+            if (hosts.Count > 0)
+            {
+                HostList.SelectedIndex = 0;
+                InputHost.Text = hosts[0].Addr;
+                TxtNoHosts.Visibility = Visibility.Collapsed;
+                TxtStatus.Text = $"{hosts.Count} Host(s) gefunden";
+            }
+            else
+            {
+                TxtNoHosts.Visibility = Visibility.Visible;
+                TxtStatus.Text = "Keine Hosts gefunden — IP manuell eintragen.";
+            }
+        }
+        catch (Exception ex)
+        {
+            TxtStatus.Text = "Backend (ParsRust.exe) nicht gefunden.";
+            ShowError("Discovery fehlgeschlagen", ex.Message);
+        }
+    }
+
+    private async void BtnRefreshHosts_Click(object sender, RoutedEventArgs e)
+        => await RefreshHostsAsync();
+
+    private void MainNav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
+        TabComputers.Visibility = tag == "pc" ? Visibility.Visible : Visibility.Collapsed;
+        TabSettings.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SelectNav(string tag)
+    {
+        foreach (var item in MainNav.MenuItems)
+        {
+            if (item is NavigationViewItem nvi && nvi.Tag as string == tag)
+            {
+                MainNav.SelectedItem = nvi;
+                break;
+            }
+        }
+    }
+
+    private void BtnBack_Click(object sender, RoutedEventArgs e) => SelectNav("pc");
+
+    private void HostList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (HostList.SelectedItem is DiscoveredHost h)
+            InputHost.Text = h.Addr;
+    }
+
+    // Null-guards: ValueChanged fires while InitializeComponent still applies
+    // the initial Value from XAML, before the label fields are assigned.
+    private void FpsSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (TxtFpsValue != null) TxtFpsValue.Text = $"{(int)e.NewValue} FPS";
+    }
+
+    private void BitrateSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (TxtBitrateValue != null) TxtBitrateValue.Text = $"{(int)e.NewValue} Mbit/s";
+    }
+
+    private void ShowError(string title, string message)
+    {
+        ErrorBar.Title = title;
+        ErrorBar.Message = message;
+        ErrorBar.IsOpen = true;
+    }
+
+    private void BtnConnect_Click(object sender, RoutedEventArgs e)
+    {
+        var host = InputHost.Text.Trim();
+        if (string.IsNullOrEmpty(host))
+        {
+            ShowError("Host fehlt", "Bitte Host/IP eingeben oder einen Host aus der Liste wählen.");
+            return;
+        }
+        ErrorBar.IsOpen = false;
+        try
+        {
+            _session?.Dispose();
+            _session = new BackendSession();
+            _session.FrameReceived += OnFrameReceived;
+            _session.SessionEnded += reason =>
+                DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
+            _session.StartClient(
+                host,
+                InputPin.Password,
+                (int)FpsSlider.Value,
+                (int)BitrateSlider.Value,
+                ToggleAudio.IsOn,
+                ToggleProtoV2.IsOn);
+        }
+        catch (Exception ex)
+        {
+            ShowError("Verbinden fehlgeschlagen", ex.Message);
+            return;
+        }
+        ShowViewer(host);
+    }
+
+    private void ShowViewer(string host)
+    {
+        _inViewer = true;
+        _sbs = null;
+        _fw = _fh = 0;
+        _lastNx = _lastNy = -1;
+        MainNav.Visibility = Visibility.Collapsed;
+        ViewerGrid.Visibility = Visibility.Visible;
+        TxtViewerStatus.Text = $"Verbinde mit {host} …";
+        VideoImage.Focus(FocusState.Programmatic);
+    }
+
+    private void DisconnectUi(string status)
+    {
+        _session?.Stop();
+        _session?.Dispose();
+        _session = null;
+        _sbs = null;
+        VideoImage.Source = null;
+        _inViewer = false;
+        ViewerGrid.Visibility = Visibility.Collapsed;
+        MainNav.Visibility = Visibility.Visible;
+        TxtStatus.Text = status;
+        SelectNav("pc");
+    }
+
+    private void BtnDisconnect_Click(object sender, RoutedEventArgs e)
+        => DisconnectUi("Getrennt.");
+
+    // Runs on the pipe reader thread; the actual bitmap upload happens on
+    // the UI thread via the dispatcher.
+    private void OnFrameReceived(uint seq, int w, int h, byte[] rgba)
+    {
+        DispatcherQueue.TryEnqueue(() => _ = ShowFrameAsync(rgba, w, h));
+    }
+
+    private async Task ShowFrameAsync(byte[] rgba, int w, int h)
+    {
+        if (!_inViewer) return;
+        try
+        {
+            IBuffer detached;
+            using (var writer = new DataWriter())
+            {
+                writer.WriteBytes(rgba);
+                await writer.FlushAsync();
+                detached = writer.DetachBuffer();
+            }
+            var bitmap = SoftwareBitmap.CreateCopyFromBuffer(detached, BitmapPixelFormat.Rgba8, w, h);
+            if (_sbs == null || _fw != w || _fh != h)
+            {
+                _sbs = new SoftwareBitmapSource();
+                VideoImage.Source = _sbs;
+                _fw = w;
+                _fh = h;
+            }
+            await _sbs.SetBitmapAsync(bitmap);
+            bitmap.Dispose();
+            TxtViewerStatus.Text = $"{w}×{h}";
+        }
+        catch
+        {
+            // Viewer was closed while a frame was in flight.
+        }
+    }
+
+    private bool MapPointer(PointerRoutedEventArgs e, out float nx, out float ny)
+    {
+        nx = ny = 0;
+        if (_fw == 0 || _fh == 0) return false;
+        var pos = e.GetCurrentPoint(VideoImage).Position;
+        double aw = VideoImage.ActualWidth, ah = VideoImage.ActualHeight;
+        if (aw <= 0 || ah <= 0) return false;
+        double scale = Math.Min(aw / _fw, ah / _fh);
+        double rw = _fw * scale, rh = _fh * scale;
+        double ox = (aw - rw) / 2.0, oy = (ah - rh) / 2.0;
+        nx = (float)Math.Clamp((pos.X - ox) / rw, 0.0, 1.0);
+        ny = (float)Math.Clamp((pos.Y - oy) / rh, 0.0, 1.0);
+        return true;
+    }
+
+    private void SendMove(float nx, float ny, bool force)
+    {
+        if (!force && _lastNx >= 0 &&
+            Math.Abs(nx - _lastNx) < 0.002f && Math.Abs(ny - _lastNy) < 0.002f) return;
+        _lastNx = nx;
+        _lastNy = ny;
+        _session?.SendInput(FormattableString.Invariant(
+            $"{{\"kind\":\"mouse_move\",\"x\":{nx:0.####},\"y\":{ny:0.####}}}"));
+    }
+
+    private void VideoImage_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_inViewer || !MapPointer(e, out var nx, out var ny)) return;
+        SendMove(nx, ny, false);
+    }
+
+    private void VideoImage_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_inViewer) return;
+        VideoImage.CapturePointer(e.Pointer);
+        if (!MapPointer(e, out var nx, out var ny)) return;
+        SendMove(nx, ny, true);
+        var props = e.GetCurrentPoint(VideoImage).Properties;
+        var btn = props.IsLeftButtonPressed ? "left"
+                : props.IsRightButtonPressed ? "right" : "middle";
+        _session?.SendInput(FormattableString.Invariant(
+            $"{{\"kind\":\"mouse_button\",\"button\":\"{btn}\",\"pressed\":true,\"x\":{nx:0.####},\"y\":{ny:0.####}}}"));
+    }
+
+    private void VideoImage_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_inViewer) return;
+        if (!MapPointer(e, out var nx, out var ny)) return;
+        var props = e.GetCurrentPoint(VideoImage).Properties;
+        // On release the pressed flags are already cleared; use the pointer
+        // type-independent fallback: left button for the primary release.
+        _ = props;
+        _session?.SendInput(FormattableString.Invariant(
+            $"{{\"kind\":\"mouse_button\",\"button\":\"left\",\"pressed\":false,\"x\":{nx:0.####},\"y\":{ny:0.####}}}"));
+    }
+
+    private void VideoImage_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_inViewer) return;
+        var delta = e.GetCurrentPoint(VideoImage).Properties.MouseWheelDelta;
+        var dy = delta / 120f;
+        _session?.SendInput(FormattableString.Invariant(
+            $"{{\"kind\":\"mouse_wheel\",\"dx\":0.0,\"dy\":{dy:0.0}}}"));
+    }
+
+    private static string? VkToRemoteKey(VirtualKey key)
+    {
+        var vk = (int)key;
+        return vk switch
+        {
+            0x0D => "enter",
+            0x1B => "escape",
+            0x08 => "backspace",
+            0x2E => "delete",
+            0x2D => "insert",
+            0x24 => "home",
+            0x23 => "end",
+            0x21 => "page_up",
+            0x22 => "page_down",
+            0x26 => "arrow_up",
+            0x28 => "arrow_down",
+            0x25 => "arrow_left",
+            0x27 => "arrow_right",
+            0x11 or 0xA2 => "control_left",
+            0xA3 => "control_right",
+            0x10 or 0xA0 => "shift_left",
+            0xA1 => "shift_right",
+            0x12 or 0xA4 => "alt_left",
+            0xA5 => "alt_right",
+            0x5B => "meta_left",
+            0x5C => "meta_right",
+            0x20 => "space",
+            0x09 => "tab",
+            0x14 => "caps_lock",
+            0xBD => "minus",
+            0xBB => "equal",
+            0xDB => "bracket_left",
+            0xDD => "bracket_right",
+            0xBA => "semicolon",
+            0xDE => "quote",
+            0xDC => "backslash",
+            0xBC => "comma",
+            0xBE => "period",
+            0xBF => "slash",
+            0xC0 => "backquote",
+            _ when vk >= 0x41 && vk <= 0x5A => ((char)(vk - 0x41 + 'a')).ToString(),
+            _ when vk >= '0' && vk <= '9' => $"num{vk - '0'}",
+            _ when vk >= 0x70 && vk <= 0x7B => $"f{vk - 0x6F}",
+            _ => null,
+        };
+    }
+
+    private void MainPage_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (!_inViewer) return;
+        var key = VkToRemoteKey(e.Key);
+        if (key != null)
+            _session?.SendInput($"{{\"kind\":\"key\",\"key\":\"{key}\",\"pressed\":true}}");
+    }
+
+    private void MainPage_KeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (!_inViewer) return;
+        var key = VkToRemoteKey(e.Key);
+        if (key != null)
+            _session?.SendInput($"{{\"kind\":\"key\",\"key\":\"{key}\",\"pressed\":false}}");
+    }
+}

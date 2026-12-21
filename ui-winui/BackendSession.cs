@@ -1,0 +1,215 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json;
+
+namespace ParsRustUI;
+
+public sealed record DiscoveredHost(string Instance, string Addr);
+
+/// Owns one Rust client process (--frame-pipe + --input-stdin) and the
+/// named-pipe connection that streams decoded RGBA frames to the UI.
+/// All protocol/streaming logic stays in the Rust backend.
+public sealed class BackendSession : IDisposable
+{
+    private Process? _proc;
+    private StreamWriter? _stdin;
+    private readonly object _stdinLock = new();
+    private CancellationTokenSource? _cts;
+    private NamedPipeClientStream? _pipe;
+
+    /// seq, width, height, RGBA bytes (raised on the pipe reader thread).
+    public event Action<uint, int, int, byte[]>? FrameReceived;
+    /// Raised when the pipe/backend goes away (not on intentional Stop()).
+    public event Action<string>? SessionEnded;
+    /// Backend stdout/stderr lines (diagnostics).
+    public event Action<string>? LogLine;
+
+    public static string ResolveBackendPath()
+    {
+        var env = Environment.GetEnvironmentVariable("PARSRUST_BACKEND");
+        if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+
+        var baseDir = AppContext.BaseDirectory;
+        var candidates = new[]
+        {
+            Path.Combine(baseDir, "ParsRust.exe"),
+            Path.Combine(baseDir, "parsrust.exe"),
+            // bin/x64/Release/net10.0-windows10.0.26100.0 -> repo root (dev layout)
+            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "..", "ParsRust.exe")),
+            Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "ParsRust.exe")),
+            @"E:\VS\Parsrust\ParsRust.exe",
+        };
+        foreach (var c in candidates)
+        {
+            if (File.Exists(c)) return c;
+        }
+        return "ParsRust.exe";
+    }
+
+    public static async Task<List<DiscoveredHost>> DiscoverAsync(CancellationToken ct = default)
+    {
+        var backend = ResolveBackendPath();
+        var psi = new ProcessStartInfo(backend)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("discover-json");
+        psi.ArgumentList.Add("--timeout-ms");
+        psi.ArgumentList.Add("4000");
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"Backend nicht gestartet: {backend}");
+        var stdout = await proc.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
+        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        var result = new List<DiscoveredHost>();
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(stdout) ? "[]" : stdout);
+        foreach (var el in doc.RootElement.EnumerateArray())
+        {
+            var instance = el.TryGetProperty("instance", out var i) ? i.GetString() ?? "" : "";
+            var addr = el.TryGetProperty("addr", out var a) ? a.GetString() ?? "" : "";
+            result.Add(new DiscoveredHost(instance, addr));
+        }
+        return result;
+    }
+
+    public void StartClient(string host, string pin, int fps, int bitrateMbps, bool audio, bool protoV2)
+    {
+        var backend = ResolveBackendPath();
+        var pipeName = $"parsrust-ui-{Environment.ProcessId}";
+        var psi = new ProcessStartInfo(backend)
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("client");
+        psi.ArgumentList.Add("--host"); psi.ArgumentList.Add(host);
+        psi.ArgumentList.Add("--pin"); psi.ArgumentList.Add(pin);
+        psi.ArgumentList.Add("--fps"); psi.ArgumentList.Add(fps.ToString());
+        psi.ArgumentList.Add("--bitrate-mbps"); psi.ArgumentList.Add(bitrateMbps.ToString());
+        if (!audio) psi.ArgumentList.Add("--no-audio");
+        if (!protoV2) psi.ArgumentList.Add("--no-proto-v2");
+        psi.ArgumentList.Add("--accept-host-key");
+        psi.ArgumentList.Add("--frame-pipe"); psi.ArgumentList.Add(pipeName);
+        psi.ArgumentList.Add("--input-stdin");
+
+        _proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"Backend nicht gestartet: {backend}");
+        _stdin = new StreamWriter(_proc.StandardInput.BaseStream, new UTF8Encoding(false))
+        {
+            AutoFlush = true,
+        };
+        _cts = new CancellationTokenSource();
+        var ct = _cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string? line;
+                while ((line = await _proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false)) != null)
+                    LogLine?.Invoke(line);
+            }
+            catch { /* pipe/process going away */ }
+        }, ct);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string? line;
+                while ((line = await _proc.StandardError.ReadLineAsync(ct).ConfigureAwait(false)) != null)
+                    LogLine?.Invoke(line);
+            }
+            catch { /* pipe/process going away */ }
+        }, ct);
+        _ = Task.Run(() => PipeLoop(pipeName, ct), ct);
+    }
+
+    private void PipeLoop(string pipeName, CancellationToken ct)
+    {
+        try
+        {
+            var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.In,
+                PipeOptions.Asynchronous);
+            _pipe = pipe;
+            // The Rust side creates the pipe after the TCP welcome; retry.
+            var connected = false;
+            for (var i = 0; i < 200 && !ct.IsCancellationRequested; i++)
+            {
+                try
+                {
+                    pipe.ConnectAsync(ct).GetAwaiter().GetResult();
+                    connected = true;
+                    break;
+                }
+                catch (OperationCanceledException) { return; }
+                catch (TimeoutException) { Thread.Sleep(50); }
+                catch (IOException) { Thread.Sleep(50); }
+            }
+            if (!connected) return;
+
+            var header = new byte[12];
+            while (!ct.IsCancellationRequested)
+            {
+                pipe.ReadExactly(header);
+                uint seq = BitConverter.ToUInt32(header, 0);
+                int w = BitConverter.ToUInt16(header, 4);
+                int h = BitConverter.ToUInt16(header, 6);
+                uint len = BitConverter.ToUInt32(header, 8);
+                if (len != (uint)(w * h * 4)) break;
+                var payload = new byte[len];
+                pipe.ReadExactly(payload);
+                FrameReceived?.Invoke(seq, w, h, payload);
+            }
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception e)
+        {
+            if (!ct.IsCancellationRequested)
+                SessionEnded?.Invoke($"Video-Verbindung beendet: {e.Message}");
+            return;
+        }
+        if (!ct.IsCancellationRequested)
+            SessionEnded?.Invoke("Die Verbindung zum Host wurde beendet.");
+    }
+
+    /// Send one input event as a JSON line (wire InputEvent format).
+    public void SendInput(string jsonLine)
+    {
+        lock (_stdinLock)
+        {
+            try { _stdin?.WriteLine(jsonLine); }
+            catch { /* backend gone */ }
+        }
+    }
+
+    public void Stop()
+    {
+        try { _cts?.Cancel(); } catch { }
+        try { _pipe?.Dispose(); } catch { }
+        _pipe = null;
+        try { _stdin?.Dispose(); } catch { }
+        _stdin = null;
+        try
+        {
+            if (_proc is { HasExited: false })
+                _proc.Kill(entireProcessTree: true);
+        }
+        catch { }
+        try { _proc?.Dispose(); } catch { }
+        _proc = null;
+        try { _cts?.Dispose(); } catch { }
+        _cts = null;
+    }
+
+    public void Dispose() => Stop();
+}
