@@ -39,7 +39,9 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
   500 kbit/s–Startwert). Testbar per `parsrust client --simulate-loss <pct>`
   (`scripts/test-loss-recovery.ps1`).
 - **Eingaben**: Absolute Maus (normalisiert 0..1, auflösungsunabhängig),
-  Maus-Buttons, Wheel, komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
+  Maus-Buttons, Wheel, **relative Maus für FPS** (ScrollLock toggelt rohe
+Pixel-Deltas ohne Clamping/zentrierte Warp-Störung, Esc beendet den Modus),
+komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
   Pfeile, Modifier …) — auf dem Host per [enigo](https://crates.io/crates/enigo)
   (SendInput) injiziert. Release-All bei Fokusverlust/Trennnung (keine
   hängenden Tasten).

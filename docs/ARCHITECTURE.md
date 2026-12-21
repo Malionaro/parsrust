@@ -66,6 +66,8 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
 ### Input-Events (`{"kind": ...}`)
 
 `mouse_move{x,y}` (0..1 normalisiert), `mouse_button{button,pressed,x,y}`,
+`mouse_relative{dx,dy}` (rohe Pixel-Deltas, FPS-Modus) + `mouse_button_rel`
+(Buttons ohne Koordinaten/Warp),
 `mouse_wheel{dx,dy}` (winit: dy>0 = hoch; enigo scrollt positiv = runter →
 Vorzeichen wird invertiert), `key{key,pressed}` (physische Position,
 US-Layout), `mouse_leave`, `release_all`. Der Host trackt gedrückte

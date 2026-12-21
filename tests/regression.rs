@@ -403,6 +403,29 @@ fn fec_recovers_more_frames_under_simulated_loss() {
     assert_eq!(without.len(), 0, "no frame completes without the lost fragment");
 }
 
+// --- Issue #7 wire shape: relative-motion events must serialize with the
+//     documented kinds so host/client builds interoperate. ---
+#[test]
+fn relative_mouse_events_wire_shape() {
+    let rel = serde_json::to_string(&InputEvent::MouseRelative { dx: -120, dy: 45 }).unwrap();
+    assert!(rel.contains("\"kind\":\"mouse_relative\""), "{rel}");
+    assert!(rel.contains("\"dx\":-120") && rel.contains("\"dy\":45"), "{rel}");
+    let btn = serde_json::to_string(&InputEvent::MouseButtonRel {
+        button: MouseBtn::Left,
+        pressed: true,
+    })
+    .unwrap();
+    assert!(btn.contains("\"kind\":\"mouse_button_rel\""), "{btn}");
+    // Wholesale ControlMsg roundtrip through the line reader.
+    let msg = ControlMsg::Input { event: InputEvent::MouseRelative { dx: 7, dy: -2 } };
+    let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+    let mut r = MsgReader::new(Cursor::new(line.into_bytes()));
+    assert!(matches!(
+        r.read_msg(),
+        Some(ControlMsg::Input { event: InputEvent::MouseRelative { dx: 7, dy: -2 } })
+    ));
+}
+
 // --- Error: IDR detection used the wrong NAL type/base. ---
 #[test]
 fn nal_idr_detection_cases() {

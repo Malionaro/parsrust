@@ -102,6 +102,12 @@ pub enum InputEvent {
         y: f32,
     },
     /// dy > 0 = wheel up (away from user), as reported by winit.
+    /// Relative raw mouse motion in pixels (FPS/relative mode, Issue #7):
+    /// no absolute position, no clamping, host applies it 1:1.
+    MouseRelative { dx: i32, dy: i32 },
+    /// Button transition without coordinates (relative mode: the host must
+    /// not warp the cursor to a normalized position first).
+    MouseButtonRel { button: MouseBtn, pressed: bool },
     MouseWheel { dx: f32, dy: f32 },
     MouseLeave,
     Key { key: RemoteKey, pressed: bool },

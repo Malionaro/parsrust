@@ -57,6 +57,15 @@ time.sleep(0.8)
 after2 = cursor_pos()
 print("CURSOR_AFTER_MOVE_CENTER:", after2)
 
+# Relative mode (Issue #7): raw pixel deltas, no absolute warp.
+send({"type": "input", "event": {"kind": "mouse_relative", "dx": 150, "dy": 80}})
+time.sleep(0.8)
+after_rel = cursor_pos()
+print("CURSOR_AFTER_RELATIVE_150_80:", after_rel)
+send({"type": "input", "event": {"kind": "mouse_button_rel", "button": "left", "pressed": True}})
+time.sleep(0.15)
+send({"type": "input", "event": {"kind": "mouse_button_rel", "button": "left", "pressed": False}})
+
 send({"type": "input", "event": {"kind": "key", "key": "w", "pressed": True}})
 time.sleep(0.15)
 send({"type": "input", "event": {"kind": "key", "key": "w", "pressed": False}})
@@ -65,6 +74,11 @@ time.sleep(0.3)
 
 moved1 = abs(after1[0] - before[0]) > 50 or abs(after1[1] - before[1]) > 50
 moved2 = abs(after2[0] - after1[0]) > 100 or abs(after2[1] - after1[1]) > 50
+rel_dx = after_rel[0] - after2[0]
+rel_dy = after_rel[1] - after2[1]
+# Tolerance for the user moving the mouse on the same PC during the test.
+rel_ok = 80 <= rel_dx <= 240 and 20 <= rel_dy <= 160
+print("RELATIVE_DELTA:", (rel_dx, rel_dy), "OK" if rel_ok else "FAILED")
 print("INPUT_CONTROL:", "OK" if (moved1 and moved2) else "FAILED")
 print("KEY_W_SEND: OK (no crash)")
-raise SystemExit(0 if (moved1 and moved2 and packets > 0) else 1)
+raise SystemExit(0 if (moved1 and moved2 and rel_ok and packets > 0) else 1)

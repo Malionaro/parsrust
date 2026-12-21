@@ -11,6 +11,7 @@
 - [x] Interaktive Todo-Sidebar rechts (Client-Fenster + `parsrust todo`)
 - [x] H.264-Streaming: Capture (xcap/DXGI) -> openh264 -> UDP-Fragmente -> Decode -> Fenster
 - [x] Eingaben zurück: Maus (absolut), Buttons, Wheel, Tastatur (enigo/SendInput)
+- [x] Relative Maus (Raw Input) für FPS: ScrollLock-Toggle, Cursor-Grab, rohe Deltas (DeviceEvent), exakter Delta-Nachweis im Steuerungstest
 - [x] Keyframe-Recovery bei Paketverlust (Gate + RequestKeyframe, periodisches IDR)
 - [x] Audio-Streaming (Opus): WASAPI-Loopback -> Opus/UDP -> Client-Wiedergabe (WASAPI), RMS-/A/V-Sync-Messung im Headless-Test
 - [x] Capture via scrap/DXGI statt xcap-Polling: nur geaenderte Frames, Recreate bei Access-Lost, Idle-Nachweis per scripts/test-scrap-idle.ps1
@@ -20,7 +21,6 @@
 ## Offen (Details als GitHub-Issues)
 
 - [ ] Hardware-Encoding NVENC/AMF/QSV
-- [ ] Relative Maus (Raw Input) für FPS-Spiele
 - [ ] Gamepad-Durchleitung (ViGEm)
 - [ ] Cursor-Form/Metadaten synchronisieren (DXGI liefert keinen Cursor)
 - [ ] Verschlüsselte Verbindung (TLS/Noise, Protokoll v2)

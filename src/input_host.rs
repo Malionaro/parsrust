@@ -50,6 +50,26 @@ impl HostInput {
                     self.pressed_buttons.remove(&button);
                 }
             }
+            InputEvent::MouseRelative { dx, dy } => {
+                // Clamp absurd deltas from a buggy/hostile client.
+                let dx = dx.clamp(-1000, 1000);
+                let dy = dy.clamp(-1000, 1000);
+                let _ = self.enigo.move_mouse(dx, dy, Coordinate::Rel);
+            }
+            InputEvent::MouseButtonRel { button, pressed } => {
+                let btn = match button {
+                    MouseBtn::Left => Button::Left,
+                    MouseBtn::Middle => Button::Middle,
+                    MouseBtn::Right => Button::Right,
+                };
+                let dir = if pressed { Direction::Press } else { Direction::Release };
+                let _ = self.enigo.button(btn, dir);
+                if pressed {
+                    self.pressed_buttons.insert(button);
+                } else {
+                    self.pressed_buttons.remove(&button);
+                }
+            }
             InputEvent::MouseWheel { dx, dy } => {
                 // winit: dy > 0 = wheel up. enigo scroll(): positive Z = down on Windows,
                 // so negate. Clamp like a sane wheel (max ~10 notches per event burst).

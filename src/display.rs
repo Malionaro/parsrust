@@ -168,9 +168,40 @@ struct App {
     todo_path: std::path::PathBuf,
     last_cursor: (f64, f64),
     in_sidebar: bool,
+    relative_mode: bool,
+    rel_accum: (f64, f64),
 }
 
 impl App {
+    /// Toggle FPS relative-mouse mode: grab the cursor and report raw
+    /// deltas (DeviceEvent::MouseMotion) instead of absolute positions.
+    fn set_relative_mode(&mut self, on: bool) {
+        if self.relative_mode == on {
+            return;
+        }
+        self.relative_mode = on;
+        self.rel_accum = (0.0, 0.0);
+        if let Some(w) = self.window.clone() {
+            use winit::window::CursorGrabMode;
+            if on {
+                if w.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                    let _ = w.set_cursor_grab(CursorGrabMode::Confined);
+                }
+            } else {
+                let _ = w.set_cursor_grab(CursorGrabMode::None);
+            }
+            w.set_title(if on {
+                "ParsRust Client [RELATIVE MAUS]"
+            } else {
+                "ParsRust Client"
+            });
+            w.request_redraw();
+        }
+        if !on {
+            self.send_input(InputEvent::ReleaseAll);
+        }
+    }
+
     fn send_input(&self, event: InputEvent) {
         if let Ok(mut w) = self.writer.lock() {
             let _ = write_msg(&mut w, &ControlMsg::Input { event });
@@ -309,6 +340,8 @@ impl App {
             }
             let hint_y = bh.saturating_sub(10 * fs);
             minifont::draw_text(&mut buf, bw, bh, x0 + pad, hint_y, "KLICK = TOGGLE", fs, 0x6B7280);
+            let mode_label = if self.relative_mode { "RELATIV: AN" } else { "SCROLLLOCK = RELATIV" };
+            minifont::draw_text(&mut buf, bw, bh, x0 + pad, hint_y.saturating_sub(8 * fs), mode_label, fs, 0x6B7280);
             drop(list);
         }
         let _ = buf.present();
@@ -347,6 +380,28 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if !self.relative_mode {
+            return;
+        }
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event {
+            self.rel_accum.0 += delta.0;
+            self.rel_accum.1 += delta.1;
+            let dx = self.rel_accum.0.trunc() as i32;
+            let dy = self.rel_accum.1.trunc() as i32;
+            if dx != 0 || dy != 0 {
+                self.rel_accum.0 -= dx as f64;
+                self.rel_accum.1 -= dy as f64;
+                self.send_input(InputEvent::MouseRelative { dx, dy });
+            }
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &winit::event_loop::ActiveEventLoop,
@@ -366,10 +421,14 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
+                self.set_relative_mode(false);
                 self.send_input(InputEvent::ReleaseAll);
             }
             WindowEvent::Resized(_) | WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::CursorMoved { position, .. } => {
+                if self.relative_mode {
+                    return; // absolute position is meaningless under cursor grab
+                }
                 self.last_cursor = (position.x, position.y);
                 let win = self.window.clone().unwrap();
                 let size = win.inner_size();
@@ -388,6 +447,20 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 use winit::event::MouseButton as WB;
+                if self.relative_mode {
+                    // No coordinates, no sidebar hit-testing under grab.
+                    let btn = match button {
+                        WB::Left => MouseBtn::Left,
+                        WB::Middle => MouseBtn::Middle,
+                        WB::Right => MouseBtn::Right,
+                        _ => return,
+                    };
+                    self.send_input(InputEvent::MouseButtonRel {
+                        button: btn,
+                        pressed: state == ElementState::Pressed,
+                    });
+                    return;
+                }
                 let win = self.window.clone().unwrap();
                 let size = win.inner_size();
                 let (x, y) = self.last_cursor;
@@ -444,6 +517,19 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let winit::keyboard::PhysicalKey::Code(code) = key.physical_key else { return };
+                // ScrollLock toggles FPS relative-mouse mode; Escape exits it.
+                // Both are consumed locally (not forwarded to the host).
+                if key.state == ElementState::Pressed {
+                    if code == winit::keyboard::KeyCode::ScrollLock {
+                        let on = !self.relative_mode;
+                        self.set_relative_mode(on);
+                        return;
+                    }
+                    if self.relative_mode && code == winit::keyboard::KeyCode::Escape {
+                        self.set_relative_mode(false);
+                        return;
+                    }
+                }
                 let Some(remote) = map_keycode(code) else { return };
                 self.send_input(InputEvent::Key {
                     key: remote,
@@ -543,6 +629,8 @@ pub fn run(
         todo_path,
         last_cursor: (0.0, 0.0),
         in_sidebar: false,
+        relative_mode: false,
+        rel_accum: (0.0, 0.0),
     };
     event_loop.run_app(&mut app).context("winit event loop")?;
     stop.store(true, Ordering::SeqCst);
