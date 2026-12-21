@@ -29,6 +29,11 @@
                         IsBackButtonVisible="Collapsed" SelectionChanged="MainNav_SelectionChanged">
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="Computers" Tag="pc" Icon="Home" />
+                <NavigationViewItem Content="Host" Tag="host">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE7F4;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem Content="Einstellungen" Tag="settings" Icon="Setting" />
             </NavigationView.MenuItems>
 
@@ -167,6 +172,86 @@
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
                                 <Button Content="Zurück zu Computers" Click="BtnBack_Click" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ============================= HOST ============================= -->
+                    <StackPanel x:Name="TabHost" Spacing="20" Visibility="Collapsed">
+                        <StackPanel.Transitions>
+                            <TransitionCollection>
+                                <EntranceThemeTransition IsStaggeringEnabled="False" />
+                            </TransitionCollection>
+                        </StackPanel.Transitions>
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Host" Style="{StaticResource TitleTextBlockStyle}" />
+                            <TextBlock Text="Diesen PC als Host freigeben — ein Client kann sich dann mit der PIN verbinden."
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="Host-Status" Style="{StaticResource SectionTitleStyle}" />
+                                <TextBlock x:Name="TxtHostStatus" Text="Nicht aktiv"
+                                           Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <Grid ColumnSpacing="16" RowSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="90" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Text="Adresse" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtHostAddress" Grid.Column="1" Text="—" VerticalAlignment="Center" />
+                                    <Button x:Name="BtnCopyAddress" Grid.Column="2" IsEnabled="False" Padding="8,2"
+                                            ToolTipService.ToolTip="Adresse kopieren" Click="BtnCopyAddress_Click">
+                                        <FontIcon Glyph="&#xE8C8;" FontSize="12" />
+                                    </Button>
+                                    <TextBlock Grid.Row="1" Text="PIN" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtHostPin" Grid.Row="1" Grid.Column="1" Text="—" VerticalAlignment="Center"
+                                               Style="{StaticResource SubtitleTextBlockStyle}" />
+                                    <Button x:Name="BtnCopyPin" Grid.Row="1" Grid.Column="2" IsEnabled="False" Padding="8,2"
+                                            ToolTipService.ToolTip="PIN kopieren" Click="BtnCopyPin_Click">
+                                        <FontIcon Glyph="&#xE8C8;" FontSize="12" />
+                                    </Button>
+                                    <TextBlock Grid.Row="2" Text="Internet" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="TxtHostInternet" Grid.Row="2" Grid.Column="1" Text="—" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    <Button x:Name="BtnCopyInternet" Grid.Row="2" Grid.Column="2" IsEnabled="False" Padding="8,2"
+                                            ToolTipService.ToolTip="Internet-Adresse kopieren" Click="BtnCopyInternet_Click">
+                                        <FontIcon Glyph="&#xE8C8;" FontSize="12" />
+                                    </Button>
+                                </Grid>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="BtnStartHost" Content="Host starten"
+                                            Style="{StaticResource AccentButtonStyle}" MinWidth="150"
+                                            Click="BtnStartHost_Click" />
+                                    <Button x:Name="BtnStopHost" Content="Host stoppen" IsEnabled="False"
+                                            Click="BtnStopHost_Click" />
+                                    <Button x:Name="BtnCopyAll" IsEnabled="False"
+                                            ToolTipService.ToolTip="Adresse, PIN, Internet und Client-Befehl in die Zwischenablage kopieren"
+                                            Click="BtnCopyAll_Click">
+                                        <Button.Content>
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE8C8;" FontSize="13" VerticalAlignment="Center" />
+                                                <TextBlock Text="Verbindungsdaten kopieren" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button.Content>
+                                    </Button>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Host-Ausgabe" Style="{StaticResource SectionTitleStyle}" />
+                                <TextBox x:Name="TxtHostLog" IsReadOnly="True" AcceptsReturn="True"
+                                         FontFamily="Consolas" FontSize="12" MinHeight="180"
+                                         TextWrapping="NoWrap" PlaceholderText="Noch keine Ausgabe — Host starten." />
                             </StackPanel>
                         </Border>
                     </StackPanel>

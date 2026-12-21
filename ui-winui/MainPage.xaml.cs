@@ -1,9 +1,12 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using Windows.System;
@@ -13,6 +16,7 @@ namespace ParsRustUI;
 public sealed partial class MainPage : Page
 {
     private BackendSession? _session;
+    private Process? _hostProc;
     private SoftwareBitmapSource? _sbs;
     private int _fw, _fh;
     private bool _inViewer;
@@ -22,7 +26,12 @@ public sealed partial class MainPage : Page
     {
         InitializeComponent();
         Loaded += MainPage_Loaded;
-        Unloaded += (_, _) => { _session?.Dispose(); _session = null; };
+        Unloaded += (_, _) =>
+        {
+            _session?.Dispose();
+            _session = null;
+            StopHostProcess();
+        };
     }
 
     private async void MainPage_Loaded(object sender, RoutedEventArgs e)
@@ -60,10 +69,202 @@ public sealed partial class MainPage : Page
     private async void BtnRefreshHosts_Click(object sender, RoutedEventArgs e)
         => await RefreshHostsAsync();
 
+    // ---------------- Host-Modus (diesen PC freigeben) ----------------
+
+    private void SetHostUiRunning(bool running)
+    {
+        BtnStartHost.IsEnabled = !running;
+        BtnStopHost.IsEnabled = running;
+    }
+
+    private void StopHostProcess()
+    {
+        var proc = _hostProc;
+        _hostProc = null;
+        try
+        {
+            if (proc is { HasExited: false })
+                proc.Kill(entireProcessTree: true);
+        }
+        catch { }
+        try { proc?.Dispose(); } catch { }
+    }
+
+    private void BtnStartHost_Click(object sender, RoutedEventArgs e)
+    {
+        if (_hostProc is { HasExited: false }) return;
+        try
+        {
+            var psi = new ProcessStartInfo(BackendSession.ResolveBackendPath())
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("host");
+            psi.ArgumentList.Add("--fps");
+            psi.ArgumentList.Add(((int)FpsSlider.Value).ToString());
+            psi.ArgumentList.Add("--bitrate-mbps");
+            psi.ArgumentList.Add(((int)BitrateSlider.Value).ToString());
+            if (!ToggleAudio.IsOn) psi.ArgumentList.Add("--no-audio");
+            if (!ToggleProtoV2.IsOn) psi.ArgumentList.Add("--no-proto-v2");
+            var proc = Process.Start(psi)
+                ?? throw new InvalidOperationException("Host-Prozess konnte nicht gestartet werden.");
+            _hostProc = proc;
+            TxtHostLog.Text = "";
+            ClearHostInfo();
+            TxtHostStatus.Text = "Startet …";
+            SetHostUiRunning(true);
+            AppendLog($"[host] started pid={proc.Id}");
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string? line;
+                    while ((line = await proc.StandardOutput.ReadLineAsync().ConfigureAwait(false)) != null)
+                        AppendHostLog(line);
+                }
+                catch { }
+            });
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string? line;
+                    while ((line = await proc.StandardError.ReadLineAsync().ConfigureAwait(false)) != null)
+                        AppendHostLog(line);
+                }
+                catch { }
+            });
+            _ = Task.Run(async () =>
+            {
+                try { await proc.WaitForExitAsync().ConfigureAwait(false); } catch { }
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (ReferenceEquals(_hostProc, proc))
+                    {
+                        SetHostUiRunning(false);
+                        ClearHostInfo();
+                        TxtHostStatus.Text = "Beendet";
+                    }
+                });
+            });
+        }
+        catch (Exception ex)
+        {
+            ShowError("Host-Start fehlgeschlagen", ex.Message);
+        }
+    }
+
+    private void BtnStopHost_Click(object sender, RoutedEventArgs e)
+    {
+        StopHostProcess();
+        SetHostUiRunning(false);
+        ClearHostInfo();
+        TxtHostStatus.Text = "Gestoppt";
+    }
+
+    private void ClearHostInfo()
+    {
+        TxtHostAddress.Text = "—";
+        TxtHostPin.Text = "—";
+        TxtHostInternet.Text = "—";
+        UpdateCopyButtons();
+    }
+
+    private void AppendHostLog(string line)
+    {
+        AppendLog("[host] " + line);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            TxtHostLog.Text += line + "\n";
+            if (TxtHostLog.Text.Length > 20000)
+                TxtHostLog.Text = TxtHostLog.Text[^10000..];
+            ParseHostLine(line);
+        });
+    }
+
+    private void ParseHostLine(string line)
+    {
+        var t = line.Trim();
+        if (t.Contains("--pin ") && t.Contains("--host "))
+        {
+            var parts = t.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i + 1 < parts.Length; i++)
+            {
+                if (parts[i] == "--host") TxtHostAddress.Text = parts[i + 1];
+                if (parts[i] == "--pin") TxtHostPin.Text = parts[i + 1];
+            }
+            TxtHostStatus.Text = "Aktiv";
+        }
+        else if (t.StartsWith("PIN") && t.Contains(':'))
+        {
+            TxtHostPin.Text = t[(t.IndexOf(':') + 1)..].Trim();
+        }
+        else if (t.StartsWith("Internet:") && t.Contains('('))
+        {
+            var rest = t["Internet:".Length..].Trim();
+            TxtHostInternet.Text = rest.Split(' ')[0];
+        }
+        else if (t.Contains("Session aktiv"))
+        {
+            TxtHostStatus.Text = "Aktiv — Client verbunden";
+        }
+        else if (t.Contains("beendet") && t.Contains("Session"))
+        {
+            TxtHostStatus.Text = "Aktiv";
+        }
+        UpdateCopyButtons();
+    }
+
+    private static bool IsRealValue(string? text)
+        => !string.IsNullOrWhiteSpace(text) && text != "—";
+
+    private void UpdateCopyButtons()
+    {
+        BtnCopyAddress.IsEnabled = IsRealValue(TxtHostAddress.Text);
+        BtnCopyPin.IsEnabled = IsRealValue(TxtHostPin.Text);
+        BtnCopyInternet.IsEnabled = IsRealValue(TxtHostInternet.Text);
+        BtnCopyAll.IsEnabled = IsRealValue(TxtHostPin.Text) || IsRealValue(TxtHostAddress.Text);
+    }
+
+    private void CopyText(string text, string status)
+    {
+        if (!IsRealValue(text)) return;
+        var package = new DataPackage();
+        package.SetText(text);
+        Clipboard.SetContent(package);
+        TxtHostStatus.Text = status;
+    }
+
+    private void BtnCopyAddress_Click(object sender, RoutedEventArgs e)
+        => CopyText(TxtHostAddress.Text, "Adresse kopiert");
+
+    private void BtnCopyPin_Click(object sender, RoutedEventArgs e)
+        => CopyText(TxtHostPin.Text, "PIN kopiert");
+
+    private void BtnCopyInternet_Click(object sender, RoutedEventArgs e)
+        => CopyText(TxtHostInternet.Text, "Internet-Adresse kopiert");
+
+    private void BtnCopyAll_Click(object sender, RoutedEventArgs e)
+    {
+        var lines = new List<string>();
+        if (IsRealValue(TxtHostAddress.Text)) lines.Add($"Adresse: {TxtHostAddress.Text}");
+        if (IsRealValue(TxtHostPin.Text)) lines.Add($"PIN: {TxtHostPin.Text}");
+        if (IsRealValue(TxtHostInternet.Text)) lines.Add($"Internet: {TxtHostInternet.Text}");
+        if (IsRealValue(TxtHostAddress.Text) && IsRealValue(TxtHostPin.Text))
+            lines.Add($"Client: parsrust client --host {TxtHostAddress.Text} --pin {TxtHostPin.Text}");
+        CopyText(string.Join("\n", lines), "Verbindungsdaten kopiert");
+    }
+
     private void MainNav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         TabComputers.Visibility = tag == "pc" ? Visibility.Visible : Visibility.Collapsed;
+        TabHost.Visibility = tag == "host" ? Visibility.Visible : Visibility.Collapsed;
         TabSettings.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
     }
 
