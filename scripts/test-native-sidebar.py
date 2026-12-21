@@ -190,11 +190,12 @@ def compute_layout(client_w: int, client_h: int, dpi: int) -> dict:
             f"Fenster zu schmal: client_w={client_w} < {MIN_CLIENT_WIDTH}"
         )
     sidebar_w = clamp(rust_round(300 * scale), 180, max(client_w // 3, 180))
-    list_top = 16 + 16 * font_scale
-    row_h = 8 * font_scale + 12
+    # Native layout (ui/native_controls.rs): checkbox i at y = 24 + i*28, h=24.
+    list_top = 24
+    row_h = 28
     sidebar_x = client_w - sidebar_w
     checkbox_x = sidebar_x + 12
-    checkbox_y = list_top + (row_h - CHECKBOX_HEIGHT) // 2  # i = 0
+    checkbox_y = 24  # i = 0, native_controls layout()
     click_client_x = checkbox_x + 10
     click_client_y = checkbox_y + CHECKBOX_HEIGHT // 2
     return {
@@ -240,7 +241,13 @@ def bring_to_front(user32, hwnd) -> None:
 
 
 def click_first_checkbox(user32, hwnd) -> tuple[dict, tuple[int, int]]:
-    """Aktuelles Layout frisch berechnen und einmal links klicken."""
+    """Erste native Checkbox per PostMessage an das Child klicken.
+
+    Ein physischer Klick scheitert, wenn ein anderes Fenster den Punkt
+    verdeckt (SetForegroundWindow greift aus dem Hintergrund oft nicht) —
+    PostMessage an das Child-Handle ist dagegen zielgenau und löst im
+    Button-Control dasselbe BN_CLICKED aus.
+    """
     bring_to_front(user32, hwnd)
     client_w, client_h = get_client_size(user32, hwnd)
     dpi = get_dpi(user32, hwnd)
@@ -248,11 +255,35 @@ def click_first_checkbox(user32, hwnd) -> tuple[dict, tuple[int, int]]:
     screen_x, screen_y = client_to_screen(
         user32, hwnd, layout["click_client_x"], layout["click_client_y"]
     )
-    user32.SetCursorPos(screen_x, screen_y)
+    # Ziel-Child am Punkt ermitteln + Klasse ausgeben (Debug).
+    user32.ChildWindowFromPointEx.argtypes = [ctypes.c_void_p, POINT, ctypes.c_uint]
+    user32.ChildWindowFromPointEx.restype = ctypes.c_void_p
+    user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.PostMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    user32.PostMessageW.restype = ctypes.c_bool
+    user32.ScreenToClient.argtypes = [ctypes.c_void_p, ctypes.POINTER(POINT)]
+    user32.ScreenToClient.restype = ctypes.c_bool
+    pt = POINT(layout["click_client_x"], layout["click_client_y"])
+    child = user32.ChildWindowFromPointEx(hwnd, pt, 0x0001)  # CWP_SKIPINVISIBLE
+    cls_buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(child, cls_buf, 64)
+    print(f"NATIVE_SIDEBAR target class={cls_buf.value!r} child={child}")
+    if not child:
+        raise RuntimeError("kein Child-Fenster am Klickpunkt gefunden")
+    # Lokale Koordinaten im Child.
+    local = POINT(screen_x, screen_y)
+    user32.ScreenToClient(child, ctypes.byref(local))
+    lparam = ((local.y & 0xFFFF) << 16) | (local.x & 0xFFFF)
+    WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
+    user32.PostMessageW(child, WM_LBUTTONDOWN, 0x0001, lparam)  # MK_LBUTTON
     time.sleep(0.08)
-    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, None)
-    time.sleep(0.08)
-    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, None)
+    user32.PostMessageW(child, WM_LBUTTONUP, 0, lparam)
     time.sleep(0.08)
     return layout, (screen_x, screen_y)
 

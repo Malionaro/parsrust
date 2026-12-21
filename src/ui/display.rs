@@ -10,11 +10,13 @@ use anyhow::{Context, Result};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum UserEvent {
     FrameReady,
     Disconnected,
+    RelativeChanged(bool),
     Cursor {
         visible: bool,
         shape: crate::protocol::CursorShape,
@@ -175,22 +177,50 @@ struct App {
     todo: Arc<Mutex<TodoList>>,
     todo_path: std::path::PathBuf,
     last_cursor: (f64, f64),
-    in_sidebar: bool,
-    relative_mode: bool,
+    in_sidebar: Arc<AtomicBool>,
+    relative_mode: Arc<AtomicBool>,
+    native_enabled: bool,
+    /// Leaked `NativeSidebar` pointer (0 = native sidebar off). Stored as
+    /// `usize` only: the sidebar is `Box::leak`ed by `install`, and raw
+    /// HWNDs must not cross threads - App stays on the UI thread.
+    native_ptr: usize,
+    last_native_sync: Instant,
+    /// Created in `run()` from the `EventLoop` (winit 0.30 `ActiveEventLoop`
+    /// has no `create_proxy`); cloned into the native sidebar at install.
+    #[allow(dead_code)]
+    proxy: Option<winit::event_loop::EventLoopProxy<UserEvent>>,
     rel_accum: (f64, f64),
     cursor_cache: std::collections::HashMap<u64, winit::window::CustomCursor>,
     remote_cursor: Option<(bool, crate::protocol::CursorShape)>,
 }
 
 impl App {
+    fn native_sidebar(&self) -> Option<&crate::ui::native_controls::NativeSidebar> {
+        if self.native_ptr == 0 {
+            None
+        } else {
+            // Safety: UI thread only; pointer comes from `install` (Box::leak).
+            Some(unsafe { &*(self.native_ptr as *const crate::ui::native_controls::NativeSidebar) })
+        }
+    }
+
+    fn native_sidebar_mut(&mut self) -> Option<&mut crate::ui::native_controls::NativeSidebar> {
+        if self.native_ptr == 0 {
+            None
+        } else {
+            // Safety: UI thread only; pointer comes from `install` (Box::leak).
+            Some(unsafe { &mut *(self.native_ptr as *mut crate::ui::native_controls::NativeSidebar) })
+        }
+    }
+
     /// Apply the current remote cursor (or local default over the sidebar)
     /// to the window. No-op in relative mode (cursor is grabbed/hidden).
     fn apply_cursor(&mut self, el: &winit::event_loop::ActiveEventLoop) {
-        if self.relative_mode {
+        if self.relative_mode.load(Ordering::SeqCst) {
             return;
         }
         let Some(window) = self.window.clone() else { return };
-        if self.in_sidebar {
+        if self.in_sidebar.load(Ordering::SeqCst) {
             window.set_cursor_visible(true);
             window.set_cursor(winit::window::CursorIcon::Default);
             return;
@@ -238,10 +268,10 @@ impl App {
     /// Toggle FPS relative-mouse mode: grab the cursor and report raw
     /// deltas (DeviceEvent::MouseMotion) instead of absolute positions.
     fn set_relative_mode(&mut self, on: bool, el: &winit::event_loop::ActiveEventLoop) {
-        if self.relative_mode == on {
+        if self.relative_mode.load(Ordering::SeqCst) == on {
             return;
         }
-        self.relative_mode = on;
+        self.relative_mode.store(on, Ordering::SeqCst);
         self.rel_accum = (0.0, 0.0);
         if let Some(w) = self.window.clone() {
             use winit::window::CursorGrabMode;
@@ -346,66 +376,70 @@ impl App {
             let x0 = stream_w;
             fill_rect(&mut buf, bw, bh, x0, 0, layout.sidebar_w, bh, 0x111827);
             fill_rect(&mut buf, bw, bh, x0, 0, (fs / 2).max(1), bh, 0x374151);
-            let pad = 4 * fs;
-            minifont::draw_text(&mut buf, bw, bh, x0 + pad, 10, "PARSRUST TODO", fs, 0x38BDF8);
-            let list = self.todo.lock().unwrap();
-            let done = list.done_count();
-            let total = list.items.len();
-            minifont::draw_text(
-                &mut buf, bw, bh, x0 + pad, 10 + 8 * fs,
-                &format!("DONE {done}/{total}"), fs, 0x9CA3AF,
-            );
-            let cb = 4 * fs; // checkbox size
-            let max_chars = ((layout.sidebar_w.saturating_sub(pad * 2 + cb + 2 * fs)) / (4 * fs)) as usize;
-            for (i, item) in list.items.iter().enumerate() {
-                let ry = layout.list_top + i as u32 * layout.row_h;
-                if ry + layout.row_h > bh {
-                    break;
-                }
-                let bx = x0 + pad;
-                let by = ry + (layout.row_h - cb) / 2;
-                // Checkbox border.
-                let edge = (fs / 2).max(1);
-                fill_rect(&mut buf, bw, bh, bx, by, cb, edge, 0xE5E7EB);
-                fill_rect(&mut buf, bw, bh, bx, by + cb - edge, cb, edge, 0xE5E7EB);
-                fill_rect(&mut buf, bw, bh, bx, by, edge, cb, 0xE5E7EB);
-                fill_rect(&mut buf, bw, bh, bx + cb - edge, by, edge, cb, 0xE5E7EB);
-                if item.done {
-                    fill_rect(&mut buf, bw, bh, bx + edge, by + edge, cb - 2 * edge, cb - 2 * edge, 0x22C55E);
-                }
-                let title = truncate_title(&item.title, max_chars.max(1));
-                let color = if item.done { 0x6B7280 } else { 0xE5E7EB };
+            // Native sidebar active: only the dark fill + separator above;
+            // the real Win32 child controls are drawn on top of this rect.
+            if self.native_ptr == 0 {
+                let pad = 4 * fs;
+                minifont::draw_text(&mut buf, bw, bh, x0 + pad, 10, "PARSRUST TODO", fs, 0x38BDF8);
+                let list = self.todo.lock().unwrap();
+                let done = list.done_count();
+                let total = list.items.len();
                 minifont::draw_text(
-                    &mut buf, bw, bh,
-                    bx + cb + 2 * fs, ry + (layout.row_h - 5 * fs) / 2,
-                    &title, fs, color,
+                    &mut buf, bw, bh, x0 + pad, 10 + 8 * fs,
+                    &format!("DONE {done}/{total}"), fs, 0x9CA3AF,
                 );
-            }
-            // Stream stats below the list (no invented RTT - TCP ping not in protocol v1).
-            let mut sy = layout.list_top + total as u32 * layout.row_h + 6 * fs;
-            let (vw, vh) = (vw0, vh0);
-            let lines = [
-                "STREAM".to_string(),
-                format!("RES {vw}x{vh}"),
-                format!("FPS {:.0}", f32::from_bits(self.stats.host_fps.load(Ordering::Relaxed) as u32)),
-                format!("FRAMES {}", self.stats.frames_decoded.load(Ordering::Relaxed)),
-                format!("SENT {}", self.stats.host_frames_sent.load(Ordering::Relaxed)),
-                format!("DROP {}", self.stats.dropped.load(Ordering::Relaxed)),
-                format!("AUD {}", self.stats.audio_packets.load(Ordering::Relaxed)),
-            ];
-            for line in &lines {
-                if sy + 5 * fs > bh {
-                    break;
+                let cb = 4 * fs; // checkbox size
+                let max_chars = ((layout.sidebar_w.saturating_sub(pad * 2 + cb + 2 * fs)) / (4 * fs)) as usize;
+                for (i, item) in list.items.iter().enumerate() {
+                    let ry = layout.list_top + i as u32 * layout.row_h;
+                    if ry + layout.row_h > bh {
+                        break;
+                    }
+                    let bx = x0 + pad;
+                    let by = ry + (layout.row_h - cb) / 2;
+                    // Checkbox border.
+                    let edge = (fs / 2).max(1);
+                    fill_rect(&mut buf, bw, bh, bx, by, cb, edge, 0xE5E7EB);
+                    fill_rect(&mut buf, bw, bh, bx, by + cb - edge, cb, edge, 0xE5E7EB);
+                    fill_rect(&mut buf, bw, bh, bx, by, edge, cb, 0xE5E7EB);
+                    fill_rect(&mut buf, bw, bh, bx + cb - edge, by, edge, cb, 0xE5E7EB);
+                    if item.done {
+                        fill_rect(&mut buf, bw, bh, bx + edge, by + edge, cb - 2 * edge, cb - 2 * edge, 0x22C55E);
+                    }
+                    let title = truncate_title(&item.title, max_chars.max(1));
+                    let color = if item.done { 0x6B7280 } else { 0xE5E7EB };
+                    minifont::draw_text(
+                        &mut buf, bw, bh,
+                        bx + cb + 2 * fs, ry + (layout.row_h - 5 * fs) / 2,
+                        &title, fs, color,
+                    );
                 }
-                let c = if line == "STREAM" { 0x38BDF8 } else { 0xE5E7EB };
-                minifont::draw_text(&mut buf, bw, bh, x0 + pad, sy, line, fs, c);
-                sy += 8 * fs;
+                // Stream stats below the list (no invented RTT - TCP ping not in protocol v1).
+                let mut sy = layout.list_top + total as u32 * layout.row_h + 6 * fs;
+                let (vw, vh) = (vw0, vh0);
+                let lines = [
+                    "STREAM".to_string(),
+                    format!("RES {vw}x{vh}"),
+                    format!("FPS {:.0}", f32::from_bits(self.stats.host_fps.load(Ordering::Relaxed) as u32)),
+                    format!("FRAMES {}", self.stats.frames_decoded.load(Ordering::Relaxed)),
+                    format!("SENT {}", self.stats.host_frames_sent.load(Ordering::Relaxed)),
+                    format!("DROP {}", self.stats.dropped.load(Ordering::Relaxed)),
+                    format!("AUD {}", self.stats.audio_packets.load(Ordering::Relaxed)),
+                ];
+                for line in &lines {
+                    if sy + 5 * fs > bh {
+                        break;
+                    }
+                    let c = if line == "STREAM" { 0x38BDF8 } else { 0xE5E7EB };
+                    minifont::draw_text(&mut buf, bw, bh, x0 + pad, sy, line, fs, c);
+                    sy += 8 * fs;
+                }
+                let hint_y = bh.saturating_sub(10 * fs);
+                minifont::draw_text(&mut buf, bw, bh, x0 + pad, hint_y, "KLICK = TOGGLE", fs, 0x6B7280);
+                let mode_label = if self.relative_mode.load(Ordering::SeqCst) { "RELATIV: AN" } else { "SCROLLLOCK = RELATIV" };
+                minifont::draw_text(&mut buf, bw, bh, x0 + pad, hint_y.saturating_sub(8 * fs), mode_label, fs, 0x6B7280);
+                drop(list);
             }
-            let hint_y = bh.saturating_sub(10 * fs);
-            minifont::draw_text(&mut buf, bw, bh, x0 + pad, hint_y, "KLICK = TOGGLE", fs, 0x6B7280);
-            let mode_label = if self.relative_mode { "RELATIV: AN" } else { "SCROLLLOCK = RELATIV" };
-            minifont::draw_text(&mut buf, bw, bh, x0 + pad, hint_y.saturating_sub(8 * fs), mode_label, fs, 0x6B7280);
-            drop(list);
         }
         let _ = buf.present();
     }
@@ -422,7 +456,46 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
             if let Some(ctx) = &self.context {
                 self.surface = softbuffer::Surface::new(ctx, window.clone()).ok();
             }
-            self.window = Some(window);
+            self.window = Some(window.clone());
+            if self.native_enabled {
+                #[cfg(windows)]
+                {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let hwnd = window
+                        .window_handle()
+                        .ok()
+                        .and_then(|h| match h.as_raw() {
+                            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as usize),
+                            _ => None,
+                        });
+                    match (hwnd, self.proxy.clone()) {
+                        (Some(hwnd), Some(proxy)) => {
+                            let size = window.inner_size();
+                            let (layout, _) =
+                                sidebar_layout(size.width, window.scale_factor());
+                            let ptr = crate::ui::native_controls::NativeSidebar::install(
+                                hwnd,
+                                layout.sidebar_w as usize,
+                                self.todo.clone(),
+                                self.todo_path.clone(),
+                                self.in_sidebar.clone(),
+                                self.relative_mode.clone(),
+                                self.writer.clone(),
+                                proxy,
+                            );
+                            self.native_ptr = ptr;
+                            if ptr != 0 {
+                                if let Some(side) = self.native_sidebar() {
+                                    side.layout(size.width as i32, size.height as i32);
+                                }
+                            }
+                        }
+                        _ => {
+                            eprintln!("native sidebar: kein Win32-Window-Handle/Proxy, Mini-Font-Fallback");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -432,9 +505,40 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 if let Some(f) = self.latest.lock().unwrap().take() {
                     self.current = Some(f);
                 }
+                if self.native_ptr != 0
+                    && self.last_native_sync.elapsed() >= Duration::from_millis(250)
+                {
+                    let (vw, vh) = self.frame_size();
+                    let host_fps = f32::from_bits(
+                        self.stats.host_fps.load(Ordering::Relaxed) as u32,
+                    );
+                    let stats_text = format!(
+                        "{}x{} · {} fps · {} frames · drop {} · aud {}",
+                        vw,
+                        vh,
+                        host_fps,
+                        self.stats.frames_decoded.load(Ordering::Relaxed),
+                        self.stats.dropped.load(Ordering::Relaxed),
+                        self.stats.audio_packets.load(Ordering::Relaxed),
+                    );
+                    let mode_text = if self.relative_mode.load(Ordering::SeqCst) {
+                        "RELATIV: AN"
+                    } else {
+                        "SCROLLLOCK = RELATIV"
+                    };
+                    if let Some(side) = self.native_sidebar() {
+                        side.sync_from_todo();
+                        side.set_stats(&stats_text);
+                        side.set_mode(mode_text);
+                    }
+                    self.last_native_sync = Instant::now();
+                }
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            }
+            UserEvent::RelativeChanged(on) => {
+                self.set_relative_mode(on, _el);
             }
             UserEvent::Disconnected => {
                 self.send_input(InputEvent::ReleaseAll);
@@ -453,7 +557,7 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
         _device_id: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
-        if !self.relative_mode {
+        if !self.relative_mode.load(Ordering::SeqCst) {
             return;
         }
         if let winit::event::DeviceEvent::MouseMotion { delta } = event {
@@ -491,9 +595,23 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 self.set_relative_mode(false, event_loop);
                 self.send_input(InputEvent::ReleaseAll);
             }
-            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Resized(size) => {
+                if self.native_ptr != 0 {
+                    if let Some(window) = self.window.clone() {
+                        let (layout, _) = sidebar_layout(size.width, window.scale_factor());
+                        if let Some(side) = self.native_sidebar_mut() {
+                            side.set_sidebar_width(layout.sidebar_w as usize);
+                        }
+                        if let Some(side) = self.native_sidebar() {
+                            side.layout(size.width as i32, size.height as i32);
+                        }
+                    }
+                }
+                self.draw();
+            }
+            WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::CursorMoved { position, .. } => {
-                if self.relative_mode {
+                if self.relative_mode.load(Ordering::SeqCst) {
                     return; // absolute position is meaningless under cursor grab
                 }
                 self.last_cursor = (position.x, position.y);
@@ -501,17 +619,17 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 let size = win.inner_size();
                 let (_, stream_w) = sidebar_layout(size.width, win.scale_factor());
                 if position.x >= stream_w as f64 {
-                    if !self.in_sidebar {
-                        self.in_sidebar = true;
+                    if !self.in_sidebar.load(Ordering::SeqCst) {
+                        self.in_sidebar.store(true, Ordering::SeqCst);
                         self.send_input(InputEvent::MouseLeave);
                         self.apply_cursor(event_loop);
                     }
                 } else {
-                    if self.in_sidebar {
-                        self.in_sidebar = false;
+                    if self.in_sidebar.load(Ordering::SeqCst) {
+                        self.in_sidebar.store(false, Ordering::SeqCst);
                         self.apply_cursor(event_loop);
                     }
-                    self.in_sidebar = false;
+                    self.in_sidebar.store(false, Ordering::SeqCst);
                     if let Some((nx, ny)) = self.normalized_pos(position.x, position.y) {
                         self.send_input(InputEvent::MouseMove { x: nx, y: ny });
                     }
@@ -519,7 +637,7 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 use winit::event::MouseButton as WB;
-                if self.relative_mode {
+                if self.relative_mode.load(Ordering::SeqCst) {
                     // No coordinates, no sidebar hit-testing under grab.
                     let btn = match button {
                         WB::Left => MouseBtn::Left,
@@ -537,7 +655,9 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 let size = win.inner_size();
                 let (x, y) = self.last_cursor;
                 // Sidebar clicks toggle todos LOCALLY (never forwarded to host).
-                if state == ElementState::Pressed && button == WB::Left {
+                // Native mode: the Win32 checkbox handles the click itself,
+                // so the mini-font hit-test block is skipped entirely.
+                if self.native_ptr == 0 && state == ElementState::Pressed && button == WB::Left {
                     if let Some(idx) = todo_index_at(x, y, size.width, win.scale_factor()) {
                         let (layout2, _) = sidebar_layout(size.width, win.scale_factor());
                         let mut list = self.todo.lock().unwrap();
@@ -556,9 +676,19 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 }
-                self.in_sidebar = x >= sidebar_layout(size.width, win.scale_factor()).1 as f64;
-                if self.in_sidebar {
-                    return;
+                if self.native_ptr != 0 {
+                    // Subclass mouse tracking owns this flag in native mode
+                    // (last_cursor can be stale over child controls).
+                    if self.in_sidebar.load(Ordering::SeqCst) {
+                        return;
+                    }
+                } else {
+                    let in_sidebar =
+                        x >= sidebar_layout(size.width, win.scale_factor()).1 as f64;
+                    self.in_sidebar.store(in_sidebar, Ordering::SeqCst);
+                    if in_sidebar {
+                        return;
+                    }
                 }
                 let btn = match button {
                     WB::Left => MouseBtn::Left,
@@ -575,7 +705,7 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 });
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.in_sidebar {
+                if self.in_sidebar.load(Ordering::SeqCst) {
                     return;
                 }
                 let (dx, dy): (f32, f32) = match delta {
@@ -593,11 +723,13 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                 // Both are consumed locally (not forwarded to the host).
                 if key.state == ElementState::Pressed {
                     if code == winit::keyboard::KeyCode::ScrollLock {
-                        let on = !self.relative_mode;
+                        let on = !self.relative_mode.load(Ordering::SeqCst);
                         self.set_relative_mode(on, event_loop);
                         return;
                     }
-                    if self.relative_mode && code == winit::keyboard::KeyCode::Escape {
+                    if self.relative_mode.load(Ordering::SeqCst)
+                        && code == winit::keyboard::KeyCode::Escape
+                    {
                         self.set_relative_mode(false, event_loop);
                         return;
                     }
@@ -709,11 +841,13 @@ pub fn run(
     remote_w: u32,
     remote_h: u32,
     todo_file: Option<&str>,
+    native_sidebar: bool,
 ) -> Result<()> {
     let todo_path = crate::todo::resolve_path(todo_file);
     let todo = TodoList::load(&todo_path).unwrap_or_else(|_| TodoList::seeded());
     let context = softbuffer::Context::new(event_loop.owned_display_handle())
         .map_err(|e| anyhow::anyhow!("softbuffer context: {e:?}"))?;
+    let proxy = event_loop.create_proxy();
     let mut app = App {
         context: Some(context),
         window: None,
@@ -728,8 +862,12 @@ pub fn run(
         todo: Arc::new(Mutex::new(todo)),
         todo_path,
         last_cursor: (0.0, 0.0),
-        in_sidebar: false,
-        relative_mode: false,
+        in_sidebar: Arc::new(AtomicBool::new(false)),
+        relative_mode: Arc::new(AtomicBool::new(false)),
+        native_enabled: native_sidebar,
+        native_ptr: 0,
+        last_native_sync: Instant::now(),
+        proxy: Some(proxy),
         rel_accum: (0.0, 0.0),
         cursor_cache: std::collections::HashMap::new(),
         remote_cursor: None,

@@ -32,6 +32,8 @@ pub struct ClientConfig {
     pub simulate_loss_percent: u32,
     /// Discover the host via mDNS (_parsrust._tcp) instead of --host.
     pub discover: bool,
+    /// Native Win32 sidebar (checkboxes/labels) instead of the mini-font sidebar.
+    pub native_sidebar: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -454,5 +456,6 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         remote_w,
         remote_h,
         cfg.todo_file.as_deref(),
+        cfg.native_sidebar,
     )
 }

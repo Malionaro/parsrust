@@ -93,6 +93,9 @@ enum Command {
         /// Dev/Test: simuliert UDP-Paketverlust auf dem Empfangsweg (Prozent)
         #[arg(long = "simulate-loss", default_value_t = 0)]
         simulate_loss: u32,
+        /// Native Win32-Sidebar (Checkboxen/Labels) statt Mini-Font-Sidebar
+        #[arg(long)]
+        native_sidebar: bool,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -124,7 +127,7 @@ fn main() {
                 encoder,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -137,6 +140,7 @@ fn main() {
                 audio: !no_audio,
                 simulate_loss_percent: simulate_loss.min(90),
                 discover,
+                native_sidebar,
             })
         }
         Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),

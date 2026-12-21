@@ -32,7 +32,7 @@ $h = Start-Process powershell -ArgumentList @("-NoExit", "-Command", $hostCmd) -
 Write-Host "Host-Fenster PID $($h.Id) gestartet, warte auf Listener..."
 Start-Sleep -Seconds 2
 
-$c = Start-Process $Exe -ArgumentList @("client", "--host", "127.0.0.1:47990", "--pin", $pin, "--no-audio") -PassThru
+$c = Start-Process $Exe -ArgumentList @("client", "--host", "127.0.0.1:47990", "--pin", $pin, "--no-audio", "--native-sidebar") -PassThru
 Write-Host "GUI-Client PID $($c.Id) gestartet (Fenster 'ParsRust Client')"
 
 $todoCmd = "`$host.UI.RawUI.WindowTitle = 'ParsRust Todo (interaktiv)'; & '$Exe' todo"

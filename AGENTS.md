@@ -60,9 +60,9 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 
 ## Laufende Subagenten-Arbeiten (Split nach Dateien, nie zwei an derselben Datei)
 
-- **UI-Integration (laufend)**: native Sidebar in echten Client (`src/ui/native_controls.rs` neu + Eingriffe in `display.rs`, `app/client.rs`, `main.rs`), hinter `--native-sidebar` (Default aus, Mini-Font-Fallback bleibt). Klick-Test liegt in `scripts/test-native-sidebar.py`.
-- **Gamepad-Modul (neu gestartet)**: `src/media/gamepad.rs` (gilrs-Polling, XInput-Report-Mapping, PadSink-Trait + Mock) + `InputEvent::Gamepad`-Variante in `net/protocol.rs`. Verdrahtung in host/client folgt erst nach UI-Agent (Dateikonflikt vermeiden).
-- **Krypto-Spike (neu gestartet)**: `src/net/crypto.rs` nur In-Memory-Tests (Noise-IK-Roundtrip, falscher Key, Tamper), noch keine Verdrahtung in host/client.
+- **UI-Integration (fertig)**: native Sidebar im echten Client (`src/ui/native_controls.rs`, Subclass-FFI) hinter `--native-sidebar` (Mini-Font-Fallback bleibt). Klick-Test OK (`scripts/test-native-sidebar.py`: Button-Child getoggelt, Datei wiederhergestellt).
+- **Gamepad-Modul (fertig, unverdrahtet)**: `src/media/gamepad.rs` (gilrs-Polling, XInput-Mapping, PadSink-Trait + Mock/Vigem-Stub) + `InputEvent::Gamepad` in `net/protocol.rs`; Host-Sink-Haken in `app/input_host.rs`. Verdrahtung (Client-Polling-Thread + Host-Sink) folgt nach Nutzer-Treiberentscheidung (#8).
+- **Krypto-Spike (fertig)**: `src/net/crypto.rs` In-Memory-Tests (Noise-IK-Roundtrip, falscher Key, Tamper, Fingerprint, Prologue). Verdrahtung (TCP-Framing + TOFU/known_hosts + UDP PSR2) ist Phase 1/2 von #2.
 
 ## Arbeitsregeln für Subagents (nicht vergessen!)
 
@@ -86,7 +86,7 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 
 ## Nächste Schritte (nach laufenden Agents)
 
-1. UI-Agent integrieren: `cargo test` + Build, Demo mit `--native-sidebar` starten, `scripts/test-native-sidebar.py` laufen lassen, Commit/Push, falls gut: Default prüfen.
+1. ~~UI-Agent integrieren~~ (erledigt: Klick-Test OK, native Sidebar läuft in der Demo).
 2. Gamepad-Modul verdrahten (host PadSink + client Polling-Thread) — **vorher Nutzer-Entscheidung zu ViGEm-Treiber einholen** (s. #8).
-3. TLS Phase 1 (Noise-TCP, flag-gated `--proto-v2`), dann Phase 2 (UDP PSR2/PSA2 + Replay-Fenster) — Design liegt im Krypto-Spike-Ergebnis.
+3. TLS Phase 1 (Noise-TCP, flag-gated `--proto-v2`), dann Phase 2 (UDP PSR2/PSA2 + Replay-Fenster) — Spike/Design liegt in `net/crypto.rs`.
 4. #4-Folge: AMF/QSV hinter derselben Fassade, Zero-Copy-D3D11 optional.

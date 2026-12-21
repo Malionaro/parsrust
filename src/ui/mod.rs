@@ -2,3 +2,4 @@
 
 pub mod display;
 pub mod minifont;
+pub mod native_controls;
