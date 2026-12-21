@@ -13,6 +13,10 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
 
 ## Features (v0.1.0)
 
+- **Hardware-Encoding (NVENC)**: `--encoder auto|nvenc|openh264` — auf
+  NVIDIA-GPUs (Windows) encodiert die GPU (P3/UltraLowLatency, VBV = 1 Frame,
+  SPS/PPS in jedem IDR, Bitrate-Reconfigure ohne Rebuild); ohne GPU
+  Fallback auf openh264-Software. Nachweis: `scripts/test-nvenc.ps1`.
 - **Discovery**: Der Host kündigt sich per mDNS (`_parsrust._tcp`, **ohne PIN
   im TXT**) an; `parsrust client --discover` findet ihn im LAN und verbindet
   ohne manuell eingegebene IP (Auswahl bei mehreren). Per `--no-discovery`
