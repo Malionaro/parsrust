@@ -12,6 +12,8 @@
 //! entry point is a stub (`install` returns 0) so callers stay portable.
 
 use crate::display::UserEvent;
+#[cfg(windows)]
+use crate::net::protocol::{write_msg, ControlMsg};
 use crate::todo::TodoList;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -37,6 +39,17 @@ pub struct NativeSidebar {
     title_label: usize,
     stats_label: usize,
     mode_label: usize,
+    host_edit: usize,
+    pin_edit: usize,
+    host_label: usize,
+    pin_label: usize,
+    connect_button: usize,
+    fps_track: usize,
+    fps_label: usize,
+    br_track: usize,
+    br_label: usize,
+    cur_fps: u32,
+    cur_bitrate: u32,
     sidebar_w: usize,
     todo: Arc<Mutex<TodoList>>,
     todo_path: PathBuf,
@@ -77,6 +90,7 @@ extern "system" {
         flags: u32,
     ) -> i32;
     fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
+    fn GetWindowTextW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
     fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
@@ -143,11 +157,21 @@ struct TrackMouseEvent {
 #[cfg(windows)]
 const ICC_STANDARD_CLASSES: u32 = 0x0000_0040;
 #[cfg(windows)]
+const ICC_BAR_CLASSES: u32 = 0x0000_0008;
+#[cfg(windows)]
 const WS_CHILD: u32 = 0x4000_0000;
 #[cfg(windows)]
 const WS_VISIBLE: u32 = 0x1000_0000;
 #[cfg(windows)]
+const WS_BORDER: u32 = 0x0080_0000;
+#[cfg(windows)]
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+#[cfg(windows)]
+const BS_PUSHBUTTON: u32 = 0x0000_0000;
+#[cfg(windows)]
+const ES_AUTOHSCROLL: u32 = 0x0080;
+#[cfg(windows)]
+const ES_PASSWORD: u32 = 0x0020;
 #[cfg(windows)]
 const SWP_NOZORDER: u32 = 0x0004;
 
@@ -165,6 +189,18 @@ const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_MOUSEMOVE: u32 = 0x0200;
 #[cfg(windows)]
 const WM_MOUSELEAVE: u32 = 0x02A3;
+#[cfg(windows)]
+const WM_HSCROLL: u32 = 0x0114;
+#[cfg(windows)]
+const TB_THUMBTRACK: u32 = 5;
+#[cfg(windows)]
+const TB_ENDSCROLL: u32 = 8;
+#[cfg(windows)]
+const TBM_GETPOS: u32 = 0x0400;
+#[cfg(windows)]
+const TBM_SETRANGE: u32 = 0x0401;
+#[cfg(windows)]
+const TBM_SETPOS: u32 = 0x0405;
 
 #[cfg(windows)]
 const BN_CLICKED: u32 = 0;
@@ -188,6 +224,24 @@ const ID_STATS: u32 = 401;
 #[cfg(windows)]
 const ID_MODE: u32 = 402;
 #[cfg(windows)]
+const ID_HOST_EDIT: u32 = 500;
+#[cfg(windows)]
+const ID_PIN_EDIT: u32 = 501;
+#[cfg(windows)]
+const ID_CONNECT: u32 = 502;
+#[cfg(windows)]
+const ID_FPS_TRACK: u32 = 503;
+#[cfg(windows)]
+const ID_FPS_LABEL: u32 = 504;
+#[cfg(windows)]
+const ID_BR_TRACK: u32 = 505;
+#[cfg(windows)]
+const ID_BR_LABEL: u32 = 506;
+#[cfg(windows)]
+const ID_HOST_LABEL: u32 = 507;
+#[cfg(windows)]
+const ID_PIN_LABEL: u32 = 508;
+#[cfg(windows)]
 const SUBCLASS_PARENT_ID: usize = 1;
 #[cfg(windows)]
 const SUBCLASS_CHECK_FIRST: usize = 1000;
@@ -195,6 +249,25 @@ const SUBCLASS_CHECK_FIRST: usize = 1000;
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn read_edit(hwnd: usize) -> String {
+    if hwnd == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe {
+        GetWindowTextW(
+            hwnd as *mut c_void,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        )
+    };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])
 }
 
 #[cfg(windows)]
@@ -283,6 +356,29 @@ unsafe extern "system" fn subclass_proc(
         WM_COMMAND => {
             let id = (wparam & 0xffff) as u32;
             let code = ((wparam >> 16) & 0xffff) as u32;
+            if id == ID_CONNECT && code == BN_CLICKED {
+                let host = read_edit(state.host_edit);
+                let pin = read_edit(state.pin_edit);
+                let fps = if state.fps_track != 0 {
+                    SendMessageW(state.fps_track as *mut c_void, TBM_GETPOS, 0, 0) as u32
+                } else {
+                    state.cur_fps
+                };
+                let br = if state.br_track != 0 {
+                    SendMessageW(state.br_track as *mut c_void, TBM_GETPOS, 0, 0) as u32
+                } else {
+                    state.cur_bitrate
+                };
+                if let Some(proxy) = &state.proxy {
+                    let _ = proxy.send_event(UserEvent::ReconnectRequested {
+                        host,
+                        pin,
+                        fps,
+                        bitrate_mbps: br,
+                    });
+                }
+                return 0;
+            }
             if code == BN_CLICKED && id >= ID_CHECK_FIRST {
                 let idx = (id - ID_CHECK_FIRST) as usize;
                 if idx < state.checkboxes.len() {
@@ -363,6 +459,63 @@ unsafe extern "system" fn subclass_proc(
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
+        WM_HSCROLL => {
+            let code = (wparam & 0xffff) as u32;
+            if code == TB_THUMBTRACK || code == TB_ENDSCROLL {
+                let track_hwnd = lparam as usize;
+                if track_hwnd != 0 && track_hwnd == state.fps_track {
+                    let pos = SendMessageW(
+                        state.fps_track as *mut c_void,
+                        TBM_GETPOS,
+                        0,
+                        0,
+                    ) as u32;
+                    (*state_ptr(state)).cur_fps = pos;
+                    if state.fps_label != 0 {
+                        let t = wide(&format!("FPS: {pos}"));
+                        SetWindowTextW(state.fps_label as *mut c_void, t.as_ptr());
+                    }
+                    match state.writer.lock() {
+                        Ok(mut lock) => {
+                            let _ = write_msg(&mut lock, &ControlMsg::SetFps { fps: pos });
+                        }
+                        Err(p) => {
+                            let _ = write_msg(
+                                &mut p.into_inner(),
+                                &ControlMsg::SetFps { fps: pos },
+                            );
+                        }
+                    }
+                } else if track_hwnd != 0 && track_hwnd == state.br_track {
+                    let pos = SendMessageW(
+                        state.br_track as *mut c_void,
+                        TBM_GETPOS,
+                        0,
+                        0,
+                    ) as u32;
+                    (*state_ptr(state)).cur_bitrate = pos;
+                    if state.br_label != 0 {
+                        let t = wide(&format!("Bitrate: {pos} Mbit/s"));
+                        SetWindowTextW(state.br_label as *mut c_void, t.as_ptr());
+                    }
+                    match state.writer.lock() {
+                        Ok(mut lock) => {
+                            let _ = write_msg(
+                                &mut lock,
+                                &ControlMsg::SetBitrate { bitrate_mbps: pos },
+                            );
+                        }
+                        Err(p) => {
+                            let _ = write_msg(
+                                &mut p.into_inner(),
+                                &ControlMsg::SetBitrate { bitrate_mbps: pos },
+                            );
+                        }
+                    }
+                }
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
         WM_SIZE => {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
             // Only the parent's WM_SIZE describes the client area (a
@@ -394,6 +547,10 @@ impl NativeSidebar {
         relative: Arc<AtomicBool>,
         writer: Arc<Mutex<TcpStream>>,
         proxy: EventLoopProxy<UserEvent>,
+        initial_host: &str,
+        initial_pin: &str,
+        initial_fps: u32,
+        initial_bitrate: u32,
     ) -> usize {
         if parent_hwnd == 0 {
             return 0;
@@ -408,6 +565,17 @@ impl NativeSidebar {
             title_label: 0,
             stats_label: 0,
             mode_label: 0,
+            host_edit: 0,
+            pin_edit: 0,
+            host_label: 0,
+            pin_label: 0,
+            connect_button: 0,
+            fps_track: 0,
+            fps_label: 0,
+            br_track: 0,
+            br_label: 0,
+            cur_fps: initial_fps.clamp(15, 120),
+            cur_bitrate: initial_bitrate.clamp(1, 20),
             sidebar_w,
             todo,
             todo_path,
@@ -421,7 +589,7 @@ impl NativeSidebar {
         unsafe {
             let icce = InitCommonControlsExStruct {
                 dw_size: std::mem::size_of::<InitCommonControlsExStruct>() as u32,
-                dw_icc: ICC_STANDARD_CLASSES,
+                dw_icc: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
             };
             InitCommonControlsEx(&icce);
 
@@ -491,6 +659,140 @@ impl NativeSidebar {
             );
             state.mode_label = mode as usize;
 
+            // Connection panel (below stats/mode).
+            let conn_y = stats_y + 24 + 28;
+            let fps = initial_fps.clamp(15, 120);
+            let br = initial_bitrate.clamp(1, 20);
+            state.cur_fps = fps;
+            state.cur_bitrate = br;
+
+            let host_label = create_control(
+                "STATIC",
+                "Host / IP:",
+                0,
+                x + 12,
+                conn_y,
+                w,
+                18,
+                parent_hwnd,
+                ID_HOST_LABEL,
+            );
+            state.host_label = host_label as usize;
+
+            let host_edit = create_control(
+                "EDIT",
+                initial_host,
+                WS_BORDER | ES_AUTOHSCROLL,
+                x + 12,
+                conn_y + 20,
+                w,
+                24,
+                parent_hwnd,
+                ID_HOST_EDIT,
+            );
+            state.host_edit = host_edit as usize;
+
+            let pin_label = create_control(
+                "STATIC",
+                "PIN:",
+                0,
+                x + 12,
+                conn_y + 50,
+                w,
+                18,
+                parent_hwnd,
+                ID_PIN_LABEL,
+            );
+            state.pin_label = pin_label as usize;
+
+            let pin_edit = create_control(
+                "EDIT",
+                initial_pin,
+                WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD,
+                x + 12,
+                conn_y + 70,
+                w,
+                24,
+                parent_hwnd,
+                ID_PIN_EDIT,
+            );
+            state.pin_edit = pin_edit as usize;
+
+            let connect = create_control(
+                "BUTTON",
+                "Verbinden",
+                BS_PUSHBUTTON,
+                x + 12,
+                conn_y + 102,
+                160,
+                30,
+                parent_hwnd,
+                ID_CONNECT,
+            );
+            state.connect_button = connect as usize;
+
+            let fps_label = create_control(
+                "STATIC",
+                &format!("FPS: {fps}"),
+                0,
+                x + 12,
+                conn_y + 142,
+                w,
+                20,
+                parent_hwnd,
+                ID_FPS_LABEL,
+            );
+            state.fps_label = fps_label as usize;
+
+            let fps_track = create_control(
+                "msctls_trackbar32",
+                "",
+                0,
+                x + 12,
+                conn_y + 164,
+                w,
+                28,
+                parent_hwnd,
+                ID_FPS_TRACK,
+            );
+            state.fps_track = fps_track as usize;
+            if !fps_track.is_null() {
+                let range = (15 | (120 << 16)) as isize;
+                SendMessageW(fps_track, TBM_SETRANGE, 1, range);
+                SendMessageW(fps_track, TBM_SETPOS, 1, fps as isize);
+            }
+
+            let br_label = create_control(
+                "STATIC",
+                &format!("Bitrate: {br} Mbit/s"),
+                0,
+                x + 12,
+                conn_y + 200,
+                w,
+                20,
+                parent_hwnd,
+                ID_BR_LABEL,
+            );
+            state.br_label = br_label as usize;
+
+            let br_track = create_control(
+                "msctls_trackbar32",
+                "",
+                0,
+                x + 12,
+                conn_y + 222,
+                w,
+                28,
+                parent_hwnd,
+                ID_BR_TRACK,
+            );
+            state.br_track = br_track as usize;
+            if !br_track.is_null() {
+                let range = (1 | (20 << 16)) as isize;
+                SendMessageW(br_track, TBM_SETRANGE, 1, range);
+                SendMessageW(br_track, TBM_SETPOS, 1, br as isize);
+            }
+
             // Leak: the subclass proc reads this via ref-data for the
             // window's lifetime (process exit reclaims everything).
             let ptr = Box::leak(Box::new(state)) as *mut NativeSidebar;
@@ -531,6 +833,10 @@ impl NativeSidebar {
         _relative: Arc<AtomicBool>,
         _writer: Arc<Mutex<TcpStream>>,
         _proxy: EventLoopProxy<UserEvent>,
+        _initial_host: &str,
+        _initial_pin: &str,
+        _initial_fps: u32,
+        _initial_bitrate: u32,
     ) -> usize {
         0
     }
@@ -592,6 +898,106 @@ impl NativeSidebar {
                     stats_y + 24,
                     w,
                     22,
+                    SWP_NOZORDER,
+                );
+            }
+            let conn_y = stats_y + 24 + 28;
+            if self.host_label != 0 {
+                SetWindowPos(
+                    self.host_label as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y,
+                    w,
+                    18,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.host_edit != 0 {
+                SetWindowPos(
+                    self.host_edit as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 20,
+                    w,
+                    24,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.pin_label != 0 {
+                SetWindowPos(
+                    self.pin_label as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 50,
+                    w,
+                    18,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.pin_edit != 0 {
+                SetWindowPos(
+                    self.pin_edit as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 70,
+                    w,
+                    24,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.connect_button != 0 {
+                SetWindowPos(
+                    self.connect_button as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 102,
+                    160,
+                    30,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.fps_label != 0 {
+                SetWindowPos(
+                    self.fps_label as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 142,
+                    w,
+                    20,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.fps_track != 0 {
+                SetWindowPos(
+                    self.fps_track as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 164,
+                    w,
+                    28,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.br_label != 0 {
+                SetWindowPos(
+                    self.br_label as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 200,
+                    w,
+                    20,
+                    SWP_NOZORDER,
+                );
+            }
+            if self.br_track != 0 {
+                SetWindowPos(
+                    self.br_track as *mut c_void,
+                    std::ptr::null_mut(),
+                    x + 12,
+                    conn_y + 222,
+                    w,
+                    28,
                     SWP_NOZORDER,
                 );
             }

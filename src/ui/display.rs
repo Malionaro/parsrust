@@ -21,6 +21,54 @@ pub enum UserEvent {
         visible: bool,
         shape: crate::protocol::CursorShape,
     },
+    /// Native connection panel: reconnect with new settings (self-restart
+    /// with replaced CLI args, see user_event handler).
+    ReconnectRequested {
+        host: String,
+        pin: String,
+        fps: u32,
+        bitrate_mbps: u32,
+    },
+}
+
+/// Replace flag values in a captured launch-args vector (for reconnect).
+pub fn with_replaced_args(
+    base: &[String],
+    host: &str,
+    pin: &str,
+    fps: u32,
+    bitrate_mbps: u32,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(base.len() + 4);
+    let replacements = [
+        ("--host", host.to_string()),
+        ("--pin", pin.to_string()),
+        ("--fps", fps.to_string()),
+        ("--bitrate-mbps", bitrate_mbps.to_string()),
+    ];
+    let mut seen = [false; 4];
+    let mut i = 0;
+    while i < base.len() {
+        let arg = &base[i];
+        if let Some(pos) = replacements.iter().position(|(flag, _)| flag == &arg.as_str()) {
+            if !seen[pos] {
+                out.push(arg.clone());
+                out.push(replacements[pos].1.clone());
+                seen[pos] = true;
+            }
+            i += 2; // skip old flag+value regardless
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    for (pos, (flag, value)) in replacements.iter().enumerate() {
+        if !seen[pos] {
+            out.push(flag.to_string());
+            out.push(value.clone());
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -192,6 +240,11 @@ struct App {
     rel_accum: (f64, f64),
     cursor_cache: std::collections::HashMap<u64, winit::window::CustomCursor>,
     remote_cursor: Option<(bool, crate::protocol::CursorShape)>,
+    launch_args: Vec<String>,
+    init_host: String,
+    init_pin: String,
+    init_fps: u32,
+    init_bitrate: u32,
 }
 
 impl App {
@@ -450,7 +503,10 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
         let (lw, lh) = initial_window_logical(self.remote_w, self.remote_h);
         let attrs = winit::window::Window::default_attributes()
             .with_title("ParsRust Client")
-            .with_inner_size(winit::dpi::LogicalSize::new(lw.max(320.0), lh.max(240.0)));
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                lw.max(320.0),
+                lh.max(if self.native_enabled { 800.0 } else { 240.0 }),
+            ));
         if let Ok(window) = event_loop.create_window(attrs) {
             let window = Arc::new(window);
             if let Some(ctx) = &self.context {
@@ -482,6 +538,10 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                                 self.relative_mode.clone(),
                                 self.writer.clone(),
                                 proxy,
+                                &self.init_host,
+                                &self.init_pin,
+                                self.init_fps,
+                                self.init_bitrate,
                             );
                             self.native_ptr = ptr;
                             if ptr != 0 {
@@ -547,6 +607,26 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
             UserEvent::Cursor { visible, shape } => {
                 self.remote_cursor = Some((visible, shape));
                 self.apply_cursor(_el);
+            }
+            UserEvent::ReconnectRequested {
+                host,
+                pin,
+                fps,
+                bitrate_mbps,
+            } => {
+                let args = with_replaced_args(&self.launch_args, &host, &pin, fps, bitrate_mbps);
+                eprintln!(
+                    "ParsRust: verbinde neu mit {host} (FPS {fps}, {bitrate_mbps} Mbit/s) - Neustart des Clients ..."
+                );
+                match std::process::Command::new(
+                    std::env::current_exe().unwrap_or_default(),
+                )
+                .args(&args)
+                .spawn()
+                {
+                    Ok(_) => std::process::exit(0),
+                    Err(e) => eprintln!("Neuverbindungs-Neustart fehlgeschlagen: {e}"),
+                }
             }
         }
     }
@@ -842,6 +922,11 @@ pub fn run(
     remote_h: u32,
     todo_file: Option<&str>,
     native_sidebar: bool,
+    launch_args: Vec<String>,
+    initial_host: String,
+    initial_pin: String,
+    initial_fps: u32,
+    initial_bitrate: u32,
 ) -> Result<()> {
     let todo_path = crate::todo::resolve_path(todo_file);
     let todo = TodoList::load(&todo_path).unwrap_or_else(|_| TodoList::seeded());
@@ -871,6 +956,11 @@ pub fn run(
         rel_accum: (0.0, 0.0),
         cursor_cache: std::collections::HashMap::new(),
         remote_cursor: None,
+        launch_args,
+        init_host: initial_host,
+        init_pin: initial_pin,
+        init_fps: initial_fps,
+        init_bitrate: initial_bitrate,
     };
     event_loop.run_app(&mut app).context("winit event loop")?;
     stop.store(true, Ordering::SeqCst);
@@ -880,6 +970,31 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_replaced_args_swaps_flag_values() {
+        let base: Vec<String> = [
+            "client", "--host", "1.2.3.4:47990", "--pin", "111111", "--fps", "30",
+            "--bitrate-mbps", "10", "--native-sidebar",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let out = with_replaced_args(&base, "192.168.1.5:47990", "999999", 60, 5);
+        assert_eq!(
+            out,
+            vec![
+                "client", "--host", "192.168.1.5:47990", "--pin", "999999", "--fps", "60",
+                "--bitrate-mbps", "5", "--native-sidebar",
+            ]
+        );
+        // Missing flags are appended.
+        let out2 = with_replaced_args(&["client".to_string()], "h", "p", 60, 5);
+        assert_eq!(
+            out2,
+            vec!["client", "--host", "h", "--pin", "p", "--fps", "60", "--bitrate-mbps", "5"]
+        );
+    }
 
     #[test]
     fn sidebar_hitbox_scale_2() {

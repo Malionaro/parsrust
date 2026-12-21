@@ -264,6 +264,21 @@ impl VideoEncoder {
         self.bitrate_bps
     }
 
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    /// Change target framerate at runtime (UI slider): the encoder rebuilds
+    /// on the next frame (dims reset) with the new frame-rate config; the
+    /// host pacing loop reads the same value from its atomic.
+    pub fn set_fps(&mut self, fps: u32) {
+        let fps = fps.max(1);
+        if fps != self.fps {
+            self.fps = fps;
+            self.dims = (0, 0);
+        }
+    }
+
     /// Change target bitrate at runtime (adaptive bitrate loop).
     /// NVENC: in-place `reconfigure` (no IDR, no rebuild).
     /// Software: rebuild on next encode (next frame is an IDR there).

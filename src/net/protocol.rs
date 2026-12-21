@@ -65,6 +65,10 @@ pub enum ControlMsg {
         frames_sent: u64,
         bytes_sent: u64,
     },
+    /// Client -> host live FPS target (UI slider), clamp 5..=240 hostseitig.
+    SetFps { fps: u32 },
+    /// Client -> host live bitrate target in Mbit/s (UI slider), clamp 1..=50 hostseitig.
+    SetBitrate { bitrate_mbps: u32 },
     /// Host -> client cursor state (Issue #9), sent only on change (~20 Hz poll).
     Cursor {
         visible: bool,
@@ -976,5 +980,22 @@ mod tests {
         assert_eq!(v["thumb_ry"], -16384);
         let back: InputEvent = serde_json::from_value(v).unwrap();
         assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn set_fps_and_set_bitrate_serde_roundtrip() {
+        let fps_msg = ControlMsg::SetFps { fps: 120 };
+        let fps_json = serde_json::to_string(&fps_msg).unwrap();
+        assert!(fps_json.contains(r#""type":"set_fps""#), "{fps_json}");
+        assert!(fps_json.contains(r#""fps":120"#), "{fps_json}");
+        let fps_back: ControlMsg = serde_json::from_str(&fps_json).unwrap();
+        assert!(matches!(fps_back, ControlMsg::SetFps { fps: 120 }));
+
+        let br_msg = ControlMsg::SetBitrate { bitrate_mbps: 20 };
+        let br_json = serde_json::to_string(&br_msg).unwrap();
+        assert!(br_json.contains(r#""type":"set_bitrate""#), "{br_json}");
+        assert!(br_json.contains(r#""bitrate_mbps":20"#), "{br_json}");
+        let br_back: ControlMsg = serde_json::from_str(&br_json).unwrap();
+        assert!(matches!(br_back, ControlMsg::SetBitrate { bitrate_mbps: 20 }));
     }
 }

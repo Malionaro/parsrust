@@ -13,6 +13,7 @@
 - [x] Eingaben zurück: Maus (absolut), Buttons, Wheel, Tastatur (enigo/SendInput)
 - [x] Relative Maus (Raw Input) für FPS: ScrollLock-Toggle, Cursor-Grab, rohe Deltas (DeviceEvent), exakter Delta-Nachweis im Steuerungstest
 - [x] Native Windows-UI Sidebar (Win32-Checkboxen per Subclass-FFI hinter --native-sidebar, Mini-Font-Fallback, Klick-E2E OK)
+- [x] Verbindungs-Panel + Live-FPS/Bitrate: Host/PIN-Felder + Verbinden (Client-Neustart mit neuen Args), FPS-Slider 15-120 + Bitrate-Slider 1-20 live per SetFps/SetBitrate an den Host (Host-Pacing in µs aus Atomic)
 - [x] Keyframe-Recovery bei Paketverlust (Gate + RequestKeyframe, periodisches IDR)
 - [x] Audio-Streaming (Opus): WASAPI-Loopback -> Opus/UDP -> Client-Wiedergabe (WASAPI), RMS-/A/V-Sync-Messung im Headless-Test
 - [x] Capture via scrap/DXGI statt xcap-Polling: nur geaenderte Frames, Recreate bei Access-Lost, Idle-Nachweis per scripts/test-scrap-idle.ps1

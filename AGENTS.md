@@ -60,7 +60,7 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 
 ## Laufende Subagenten-Arbeiten (Split nach Dateien, nie zwei an derselben Datei)
 
-- **UI-Integration (fertig)**: native Sidebar im echten Client (`src/ui/native_controls.rs`, Subclass-FFI) hinter `--native-sidebar` (Mini-Font-Fallback bleibt). Klick-Test OK (`scripts/test-native-sidebar.py`: Button-Child getoggelt, Datei wiederhergestellt).
+- **UI-Integration (fertig)**: native Sidebar im echten Client (`src/ui/native_controls.rs`, Subclass-FFI) hinter `--native-sidebar` (Mini-Font-Fallback bleibt). Klick-Test OK (`scripts/test-native-sidebar.py`: Button-Child getoggelt, Datei wiederhergestellt). Inkl. Verbindungs-Panel (Host/PIN-EDITs, Verbinden-Button → Client-Neustart mit neuen Args; FPS-Slider 15–120 + Bitrate-Slider 1–20 live per `SetFps`/`SetBitrate` an den Host, Host-Pacing in µs aus Atomic).
 - **Gamepad-Modul (fertig, unverdrahtet)**: `src/media/gamepad.rs` (gilrs-Polling, XInput-Mapping, PadSink-Trait + Mock/Vigem-Stub) + `InputEvent::Gamepad` in `net/protocol.rs`; Host-Sink-Haken in `app/input_host.rs`. Verdrahtung (Client-Polling-Thread + Host-Sink) folgt nach Nutzer-Treiberentscheidung (#8).
 - **Krypto-Spike (fertig)**: `src/net/crypto.rs` In-Memory-Tests (Noise-IK-Roundtrip, falscher Key, Tamper, Fingerprint, Prologue). Verdrahtung (TCP-Framing + TOFU/known_hosts + UDP PSR2) ist Phase 1/2 von #2.
 

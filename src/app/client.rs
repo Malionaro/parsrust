@@ -59,6 +59,7 @@ fn prompt_pin() -> String {
 
 pub fn run_client(cfg: ClientConfig) -> Result<()> {
     let pin = if cfg.pin.trim().is_empty() { prompt_pin() } else { cfg.pin.clone() };
+    let pin_for_launch = pin.clone(); // Hello below moves `pin`
     let host_target: String = if cfg.discover {
         let found = crate::discovery::discover(Duration::from_secs(5))?;
         if found.is_empty() {
@@ -447,6 +448,28 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
 
     // Windowed: winit owns the main thread from here.
     let event_loop = event_loop.expect("windowed mode has an event loop");
+    // Args for a possible reconnect-restart from the native panel.
+    let mut launch_args: Vec<String> = vec![
+        "client".into(),
+        "--host".into(),
+        host_target.clone(),
+        "--pin".into(),
+        pin_for_launch.clone(),
+        "--fps".into(),
+        cfg.fps.to_string(),
+        "--bitrate-mbps".into(),
+        cfg.bitrate_mbps.to_string(),
+    ];
+    if !cfg.audio {
+        launch_args.push("--no-audio".into());
+    }
+    if cfg.native_sidebar {
+        launch_args.push("--native-sidebar".into());
+    }
+    if cfg.simulate_loss_percent > 0 {
+        launch_args.push("--simulate-loss".into());
+        launch_args.push(cfg.simulate_loss_percent.to_string());
+    }
     display::run(
         event_loop,
         latest,
@@ -457,5 +480,10 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         remote_h,
         cfg.todo_file.as_deref(),
         cfg.native_sidebar,
+        launch_args,
+        host_target.clone(),
+        pin_for_launch,
+        cfg.fps,
+        cfg.bitrate_mbps,
     )
 }

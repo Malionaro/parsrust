@@ -407,6 +407,7 @@ fn handle_session(
     let target_bitrate = Arc::new(AtomicU64::new(
         (cfg.bitrate_mbps * 1_000_000).max(100_000) as u64,
     ));
+    let target_fps = Arc::new(AtomicU64::new(cfg.fps.max(1) as u64));
     let bytes_sent = Arc::new(AtomicU64::new(0));
 
     let udp = bind_udp()?;
@@ -442,6 +443,7 @@ fn handle_session(
         let force2 = force_key.clone();
         let frames2 = frames_sent.clone();
         let bitrate_target2 = target_bitrate.clone();
+        let fps_target2 = target_fps.clone();
         let bytes2 = bytes_sent.clone();
         let writer2 = writer.clone();
         let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
@@ -483,12 +485,16 @@ fn handle_session(
             let session_start = Instant::now();
             let mut next_tick = Instant::now();
             while !stop2.load(Ordering::SeqCst) {
-                next_tick += Duration::from_millis(1000 / fps as u64);
+                let cur_fps = fps_target2.load(Ordering::SeqCst).max(1) as u32;
+                next_tick += Duration::from_micros(1_000_000 / cur_fps as u64);
                 let now = Instant::now();
                 if next_tick > now {
                     std::thread::sleep(next_tick - now);
                 } else {
                     next_tick = now;
+                }
+                if cur_fps != encoder.fps() {
+                    encoder.set_fps(cur_fps);
                 }
                 let target_bps = bitrate_target2.load(Ordering::SeqCst) as u32;
                 if target_bps != encoder.bitrate_bps() {
@@ -546,7 +552,7 @@ fn handle_session(
                 let sent = frames2.fetch_add(1, Ordering::Relaxed) + 1;
                 if sent % (fps as u64 * 2).max(1) == 0 {
                     let stats = ControlMsg::Stats {
-                        fps: fps as f32,
+                        fps: encoder.fps() as f32,
                         frames_sent: sent,
                         bytes_sent: bytes2.load(Ordering::Relaxed),
                     };
@@ -719,6 +725,17 @@ fn handle_session(
                         target_bitrate.store(new_bps as u64, Ordering::SeqCst);
                     }
                 }
+                ControlMsg::SetFps { fps } => {
+                    let clamped = fps.clamp(5, 240);
+                    target_fps.store(clamped as u64, Ordering::SeqCst);
+                    eprintln!("Host: FPS gesetzt auf {clamped}");
+                }
+                ControlMsg::SetBitrate { bitrate_mbps } => {
+                    let bps = bitrate_mbps.clamp(1, 50) * 1_000_000;
+                    let applied = bitrate_controller.force_target(bps);
+                    target_bitrate.store(applied as u64, Ordering::SeqCst);
+                    eprintln!("Host: Bitrate-Ziel {} kbit/s (Client-Wunsch)", applied / 1000);
+                }
                 ControlMsg::Stats { .. } => {}
             },
             Ok(None) => {
@@ -785,6 +802,17 @@ impl BitrateController {
     }
 
     pub fn current_bps(&self) -> u32 {
+        self.current_bps
+    }
+
+    /// Force a new target bitrate (client UI slider): raises the ceiling
+    /// to at least `bps` so adaptive up-steps can exceed the initial
+    /// negotiated max, and jumps straight to the clamped target.
+    pub fn force_target(&mut self, bps: u32) -> u32 {
+        self.max_bps = bps.max(500_000);
+        self.current_bps = bps.clamp(self.min_bps, self.max_bps);
+        self.last_adjust = Instant::now();
+        self.good_streak = 0;
         self.current_bps
     }
 
@@ -875,6 +903,25 @@ mod tests {
             );
         }
         assert_eq!(c2.current_bps(), 10_000_000);
+    }
+
+    #[test]
+    fn bitrate_force_target_raises_max_and_clamps_min() {
+        let t0 = Instant::now();
+        let mut c = BitrateController::new(10_000_000, 10_000_000);
+        // Force above the negotiated max: ceiling rises with it.
+        assert_eq!(c.force_target(20_000_000), 20_000_000);
+        assert_eq!(c.current_bps(), 20_000_000);
+        // Step down on loss (cooldown from force_target has elapsed by t0+3s)...
+        assert_eq!(c.on_feedback(90, 10, 0, t0 + D::from_secs(3)), Some(16_000_000));
+        // ...and good streaks can step back up past the old 10 Mbit/s ceiling.
+        assert_eq!(c.on_feedback(100, 0, 0, t0 + D::from_secs(5)), None);
+        assert_eq!(c.on_feedback(100, 0, 0, t0 + D::from_secs(7)), None);
+        assert_eq!(c.on_feedback(100, 0, 0, t0 + D::from_secs(9)), Some(18_400_000));
+        assert!(c.current_bps() > 10_000_000);
+        // Clamp to the 500 kbit/s minimum.
+        assert_eq!(c.force_target(100_000), 500_000);
+        assert_eq!(c.current_bps(), 500_000);
     }
 
     #[test]
