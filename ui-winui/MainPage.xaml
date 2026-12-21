@@ -228,7 +228,7 @@
                             <StackPanel Spacing="14">
                                 <TextBlock Text="Host-Status" Style="{StaticResource SectionTitleStyle}" />
                                 <ToggleSwitch x:Name="ToggleAutoAccept" Header="Verbindungen automatisch annehmen (PIN genügt)"
-                                              IsOn="False" OffContent="Aus" OnContent="An" />
+                                              IsOn="True" OffContent="Aus" OnContent="An" />
                                 <TextBlock x:Name="TxtHostStatus" Text="Nicht aktiv"
                                            Style="{StaticResource SubtitleTextBlockStyle}" />
                                 <Grid ColumnSpacing="16" RowSpacing="8">
