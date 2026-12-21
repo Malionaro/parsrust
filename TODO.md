@@ -24,5 +24,5 @@
 - [ ] Gamepad-Durchleitung (ViGEm)
 - [ ] Cursor-Form/Metadaten synchronisieren (DXGI liefert keinen Cursor)
 - [ ] Verschlüsselte Verbindung (TLS/Noise, Protokoll v2)
-- [ ] Auto-Erkennung im LAN (mDNS)
+- [x] Auto-Erkennung im LAN (mDNS): Host-Announcement (_parsrust._tcp, keine Secrets im TXT) + client --discover, nach Instanz gruppiert
 - [ ] Multi-Monitor-Auswahl + Fenster-/Auflösungswechsel zur Laufzeit

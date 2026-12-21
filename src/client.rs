@@ -9,7 +9,7 @@ use crate::protocol::{
 };
 use crate::protocol::Reassembler;
 use anyhow::{bail, Context, Result};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +30,8 @@ pub struct ClientConfig {
     pub audio: bool,
     /// Dev/test: drop this % of incoming video packets (deterministic LCG).
     pub simulate_loss_percent: u32,
+    /// Discover the host via mDNS (_parsrust._tcp) instead of --host.
+    pub discover: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -55,7 +57,39 @@ fn prompt_pin() -> String {
 
 pub fn run_client(cfg: ClientConfig) -> Result<()> {
     let pin = if cfg.pin.trim().is_empty() { prompt_pin() } else { cfg.pin.clone() };
-    let addr = resolve_host(&cfg.host)?;
+    let host_target: String = if cfg.discover {
+        let found = crate::discovery::discover(Duration::from_secs(5))?;
+        if found.is_empty() {
+            bail!("keine ParsRust-Hosts gefunden (mDNS-Discovery, 5s Timeout)");
+        }
+        println!("Discovery: {} ParsRust-Host(s) gefunden:", found.len());
+        for (i, h) in found.iter().enumerate() {
+            println!("  {}. {} -> {}", i + 1, h.instance, h.addr);
+        }
+        let chosen = if found.len() == 1 || !std::io::stdin().is_terminal() {
+            found.into_iter().next().unwrap()
+        } else {
+            print!("Nummer wählen [1]: ");
+            std::io::stdout().flush().ok();
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            let idx = line
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1 && *n <= found.len())
+                .unwrap_or(1)
+                - 1;
+            found.into_iter().nth(idx).unwrap()
+        };
+        println!("Discovery: verbinde mit {} -> {}", chosen.instance, chosen.addr);
+        chosen.addr.to_string()
+    } else if cfg.host.trim().is_empty() {
+        bail!("--host fehlt (oder --discover verwenden)");
+    } else {
+        cfg.host.clone()
+    };
+    let addr = resolve_host(&host_target)?;
 
     // Create the event loop (windowed mode) BEFORE spawning threads so the
     // decode thread can wake the UI via EventLoopProxy.

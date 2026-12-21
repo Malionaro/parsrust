@@ -267,6 +267,7 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             seconds: 3,
             audio: false,
             capture: "xcap".into(),
+            discovery: false,
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

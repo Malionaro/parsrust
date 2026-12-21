@@ -13,6 +13,10 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
 
 ## Features (v0.1.0)
 
+- **Discovery**: Der Host kündigt sich per mDNS (`_parsrust._tcp`, **ohne PIN
+  im TXT**) an; `parsrust client --discover` findet ihn im LAN und verbindet
+  ohne manuell eingegebene IP (Auswahl bei mehreren). Per `--no-discovery`
+  abschaltbar. Nachweis: `scripts/test-discovery.ps1`.
 - **Host**: Bildschirmaufnahme per [scrap](https://crates.io/crates/scrap)
   (persistente DXGI-Duplication, sendet nur geänderte Frames — bei
   Stillstand fast keine CPU; `--capture scrap|xcap|auto`, Default `auto`
@@ -64,7 +68,7 @@ komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
 
 Hardware-Encoding (NVENC/AMF/QSV), Gamepad (ViGEm),
 Cursor-Form-Sync (DXGI-Frames enthalten keinen Cursor),
-Multi-Monitor, mDNS-Discovery, Verschlüsselung. Der Stand ist in
+Multi-Monitor, Verschlüsselung. Der Stand ist in
 [`TODO.md`](TODO.md) und als GitHub-Issues nachvollziehbar.
 
 ## Bauen

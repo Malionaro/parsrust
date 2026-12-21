@@ -31,6 +31,8 @@ pub struct HostConfig {
     pub audio: bool,
     /// Capture backend: "auto" | "scrap" | "xcap".
     pub capture: String,
+    /// Announce via mDNS (_parsrust._tcp, no secrets in TXT).
+    pub discovery: bool,
 }
 
 struct PinState {
@@ -111,6 +113,22 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
     } else {
         pin_state.lock().unwrap().pin = cfg.pin.clone();
         cfg.pin.clone()
+    };
+
+    // mDNS announcement for the host's lifetime (never contains the PIN).
+    let _mdns_daemon = if cfg.discovery {
+        match crate::discovery::register(port) {
+            Ok(d) => {
+                println!("  mDNS    : angekündigt (_parsrust._tcp, ohne PIN)");
+                Some(d)
+            }
+            Err(e) => {
+                eprintln!("mDNS deaktiviert (Registrierung fehlgeschlagen): {e:#}");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     println!("ParsRust Host (open-source Parsec-Alternative)");

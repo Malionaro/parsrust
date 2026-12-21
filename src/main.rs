@@ -48,12 +48,18 @@ enum Command {
         /// Capture-Backend: auto (scrap, Fallback xcap), scrap (DXGI, nur Aenderungen), xcap (Polling)
         #[arg(long, default_value = "auto")]
         capture: String,
+        /// mDNS-Ankündigung deaktivieren (Standard: an, ohne PIN im TXT)
+        #[arg(long = "no-discovery")]
+        no_discovery: bool,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
         /// Host-Adresse, z.B. 192.168.1.42:47990 (Port optional, Default 47990)
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         host: String,
+        /// Host per mDNS-Discovery finden (_parsrust._tcp) statt --host
+        #[arg(long)]
+        discover: bool,
         /// PIN vom Host (leer = interaktiv fragen)
         #[arg(long, default_value = "")]
         pin: String,
@@ -95,7 +101,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -107,9 +113,10 @@ fn main() {
                 seconds,
                 audio: !no_audio,
                 capture,
+                discovery: !no_discovery,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -121,6 +128,7 @@ fn main() {
                 todo_file,
                 audio: !no_audio,
                 simulate_loss_percent: simulate_loss.min(90),
+                discover,
             })
         }
         Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),

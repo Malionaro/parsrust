@@ -180,7 +180,6 @@ impl FrameSource for ScreenSource {
 #[cfg(windows)]
 pub struct ScrapScreenSource {
     capturer: scrap::Capturer,
-    max_width: u32,
     width: u32,
     height: u32,
     real_width: u32,
@@ -199,7 +198,6 @@ impl ScrapScreenSource {
         let (width, height) = encode_dims(real_width, real_height, max_width);
         Ok(Self {
             capturer,
-            max_width,
             width,
             height,
             real_width,

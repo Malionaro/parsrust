@@ -16,6 +16,7 @@ pub mod audio;
 pub mod capture;
 pub mod client;
 pub mod codec;
+pub mod discovery;
 pub mod display;
 pub mod host;
 pub mod input_host;
