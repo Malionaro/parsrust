@@ -272,6 +272,7 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             encoder: "openh264".into(),
             proto_v2: false,
             allow_cleartext_v1: false,
+            gamepad: false,
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -350,6 +351,7 @@ fn pin_lockout_blocks_then_rotates() {
             encoder: "openh264".into(),
             proto_v2: false,
             allow_cleartext_v1: false,
+            gamepad: false,
         });
     });
     fn try_pin(port: u16, pin: &str) -> String {

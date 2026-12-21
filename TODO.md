@@ -24,7 +24,8 @@
 
 - [x] Hardware-Encoding NVENC (rusty_nvenc, P3/ULL/VBV=1Frame, --encoder auto|nvenc|openh264 mit Fallback)
 - [x] PIN-Härtung Minimalpaket: 60s-Sperre nach 5 Fehlversuchen (--pin-lockout-secs) + Client-UDP-Quellbindung auf Handshake-IP
-- [ ] Gamepad-Durchleitung (ViGEm)
+- [x] Gamepad-Verdrahtung: Client-gilrs-Polling → InputEvent::Gamepad → Host-PadSink (Mock ohne Treiber, E2E: 3 Updates gezählt)
+- [ ] Echtes virtuelles Pad via ViGEmBus-Treiber (Nutzerentscheidung: Kernel-Treiber installieren?)
 - [x] Cursor-Form/Metadaten synchronisieren (Win32-Sampling alle 50 ms, Custom-Bitmap nur bei Änderung, Client-Cache + Sidebar-Override)
 - [x] Verschlüsselte Verbindung (Noise-IK v2, opt-in): TCP + UDP (PSR2/PSA2) AEAD-verschlüsselt, Host-Key-Persistenz, TOFU/known_hosts, Replay-Fenster — Secure-Loopback-E2E OK
 - [ ] Protokoll v2 zum Default machen (v1-Klartext nur noch per explizitem Flag) — Entscheidung offen

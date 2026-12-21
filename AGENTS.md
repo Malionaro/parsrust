@@ -54,14 +54,14 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 | 5 | scrap-Capture | Fertig (Changed-only, Recreate, Idle-Nachweis). |
 | 6 | Adaptive Bitrate + FEC | Fertig (Feedback-Loop, XOR-Parity, `--simulate-loss`). |
 | 7 | Relative Maus | Fertig (ScrollLock-Toggle, DeviceEvent-Deltas, exakt (150,80) gemessen). |
-| 8 | Gamepad ViGEm | **Offen — braucht Nutzer-Entscheidung** (Kernel-Treiber ViGEmBus 1.22.0 installieren? Admin). Code-Pfad (gilrs→XInput-Report→PadSink) kann ohne Treiber gebaut/getestet werden (Mock-Sink); echter Pad-Nachweis braucht Treiber + physisches Pad. |
+| 8 | Gamepad ViGEm | **Verdrahtung fertig** (gilrs-Polling-Thread im Client, Host-PadSink mit Mock-Fallback + Zähler, E2E: 3 Updates). Offen nur der echte ViGEm-Treiber-Sink — braucht Nutzer-Entscheidung (Kernel-Treiber ViGEmBus 1.22.0, Admin) + physisches Pad zum Testen. |
 | 9 | Cursor-Sync | Fertig (Win32-Sampling 50 ms, Custom-Bitmap, Sidebar-Override). |
 | 10 | mDNS-Discovery | Fertig (`_parsrust._tcp`, ohne Secrets, `--discover`). |
 
 ## Laufende Subagenten-Arbeiten (Split nach Dateien, nie zwei an derselben Datei)
 
 - **UI-Integration (fertig)**: native Sidebar im echten Client (`src/ui/native_controls.rs`, Subclass-FFI) hinter `--native-sidebar` (Mini-Font-Fallback bleibt). Klick-Test OK (`scripts/test-native-sidebar.py`: Button-Child getoggelt, Datei wiederhergestellt). Inkl. Verbindungs-Panel (Host/PIN-EDITs, Verbinden-Button → Client-Neustart mit neuen Args; FPS-Slider 15–120 + Bitrate-Slider 1–20 live per `SetFps`/`SetBitrate` an den Host, Host-Pacing in µs aus Atomic).
-- **Gamepad-Modul (fertig, unverdrahtet)**: `src/media/gamepad.rs` (gilrs-Polling, XInput-Mapping, PadSink-Trait + Mock/Vigem-Stub) + `InputEvent::Gamepad` in `net/protocol.rs`; Host-Sink-Haken in `app/input_host.rs`. Verdrahtung (Client-Polling-Thread + Host-Sink) folgt nach Nutzer-Treiberentscheidung (#8).
+- **Gamepad (verdrahtet, Treiber-Sink offen)**: `src/media/gamepad.rs` + `InputEvent::Gamepad` + Client-Polling-Thread (`--gamepad`) + Host-Sink-Auswahl (ViGEm → sonst Mock mit Zähler, im Session-Log sichtbar). Echter ViGEm-Sink erst nach Nutzer-Treiberentscheidung (#8).
 - **Krypto-Spike (fertig)**: `src/net/crypto.rs` In-Memory-Tests (Noise-IK-Roundtrip, falscher Key, Tamper, Fingerprint, Prologue). Verdrahtung (TCP-Framing + TOFU/known_hosts + UDP PSR2) ist Phase 1/2 von #2.
 
 ## Arbeitsregeln für Subagents (nicht vergessen!)

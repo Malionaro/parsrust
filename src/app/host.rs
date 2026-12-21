@@ -38,6 +38,8 @@ pub struct HostConfig {
     pub pin_lockout_secs: u32,
     /// Encoder backend: "auto" | "nvenc" | "openh264".
     pub encoder: String,
+    /// Accept gamepad input (--gamepad): ViGEm sink if driver present, else mock sink.
+    pub gamepad: bool,
     /// Noise-IK protocol v2 (encrypted TCP control); requires a host key.
     pub proto_v2: bool,
     /// Also accept v1 cleartext clients (only together with `proto_v2`).
@@ -900,6 +902,20 @@ fn handle_session(
 
     // Input thread (this thread): TCP reader -> enigo.
     let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
+    if cfg.gamepad {
+        if let Some(hi) = host_input.as_mut() {
+            match crate::media::gamepad::VigemPadSink::new() {
+                Ok(sink) => {
+                    eprintln!("Gamepad: ViGEm-Sink aktiv");
+                    hi.set_pad_sink(Box::new(sink));
+                }
+                Err(e) => {
+                    eprintln!("Gamepad: kein ViGEm-Treiber ({e:#}) - Mock-Sink (nur Zähler/Log)");
+                    hi.set_pad_sink(Box::new(crate::media::gamepad::MockPadSink::default()));
+                }
+            }
+        }
+    }
     let initial_bps = (cfg.bitrate_mbps * 1_000_000).max(100_000);
     let mut bitrate_controller = BitrateController::new(initial_bps, initial_bps);
     let mut prev_fb = (0u64, 0u64, 0u64); // completed, dropped, decode_errors
@@ -980,8 +996,9 @@ fn handle_session(
     if let Some(h) = cursor_handle {
         let _ = h.join();
     }
-    println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete).",
-        frames_sent.load(Ordering::Relaxed), audio_sent.load(Ordering::Relaxed));
+    println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete, {} Gamepad-Updates).",
+        frames_sent.load(Ordering::Relaxed), audio_sent.load(Ordering::Relaxed),
+        host_input.as_ref().map(|hi| hi.pad_updates()).unwrap_or(0));
 
     // One-time PIN: rotate after every successful session.
     let new_pin = generate_pin(pin_state);

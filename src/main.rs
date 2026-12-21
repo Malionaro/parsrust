@@ -63,6 +63,9 @@ enum Command {
         /// v1-Klartext-Clients zusätzlich akzeptieren (nur Tests/LAN)
         #[arg(long)]
         allow_cleartext_v1: bool,
+        /// Gamepad-Eingaben an virtuelles Pad weiterleiten (ViGEm-Treiber nötig, sonst Mock-Sink)
+        #[arg(long)]
+        gamepad: bool,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -114,6 +117,9 @@ enum Command {
         /// TOFU-Host-Key ohne Prompt akzeptieren (Tests)
         #[arg(long)]
         accept_host_key: bool,
+        /// Physikalischen Gamepad pollen (gilrs/XInput) und an den Host senden
+        #[arg(long)]
+        gamepad: bool,
     },
     /// Interaktive Todo-Liste (Terminal-UI, gleicher Datenbestand wie die Client-Sidebar rechts).
     Todo {
@@ -128,7 +134,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, allow_cleartext_v1 } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, allow_cleartext_v1, gamepad } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -145,9 +151,10 @@ fn main() {
                 encoder,
                 proto_v2,
                 allow_cleartext_v1,
+                gamepad,
             })
         }
-        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, host_key, expect_fingerprint, accept_host_key } => {
+        Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad } => {
             parsrust::client::run_client(parsrust::client::ClientConfig {
                 host,
                 pin,
@@ -165,6 +172,7 @@ fn main() {
                 host_key,
                 expect_fingerprint,
                 accept_host_key,
+                gamepad,
             })
         }
         Command::Todo { file } => parsrust::todo::run_todo(file.as_deref()),

@@ -1,5 +1,6 @@
 //! Host side: apply remote input events with enigo (dedicated thread owns the Enigo handle).
 
+use crate::media::gamepad::PadSink as _;
 use crate::protocol::{InputEvent, MouseBtn, RemoteKey};
 use anyhow::Result;
 use enigo::{
@@ -37,6 +38,10 @@ impl HostInput {
     /// Install the gamepad sink (Issue #8 wiring; None = ignore pad events).
     pub fn set_pad_sink(&mut self, sink: Box<dyn crate::media::gamepad::PadSink>) {
         self.pad_sink = Some(sink);
+    }
+
+    pub fn pad_updates(&self) -> u64 {
+        self.pad_sink.as_ref().map(|s| s.update_count()).unwrap_or(0)
     }
 
     pub fn apply(&mut self, ev: &InputEvent) {

@@ -42,6 +42,8 @@ pub struct ClientConfig {
     pub expect_fingerprint: Option<String>,
     /// Accept an unknown host key without prompting (tests only).
     pub accept_host_key: bool,
+    /// Poll a physical gamepad (gilrs/XInput) and forward states to the host.
+    pub gamepad: bool,
 }
 
 fn resolve_host(host: &str) -> Result<SocketAddr> {
@@ -269,6 +271,57 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                 if let Some(p) = proxy2 {
                     let _ = p.send_event(UserEvent::Disconnected);
                 }
+            }
+        });
+    }
+
+    // Gamepad polling thread (--gamepad, Issue #8): gilrs/XInput -> InputEvent::Gamepad.
+    if cfg.gamepad {
+        let stop_g = stop.clone();
+        let writer_g = writer.clone();
+        std::thread::spawn(move || {
+            let mut gilrs = match gilrs::Gilrs::new() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("Gamepad: gilrs nicht verfügbar: {e:?}");
+                    return;
+                }
+            };
+            let mut last_sent: Option<crate::media::gamepad::GamepadState> = None;
+            let mut last_at = Instant::now() - Duration::from_millis(250);
+            loop {
+                if stop_g.load(Ordering::SeqCst) {
+                    break;
+                }
+                let state = crate::media::gamepad::poll_first_pad(&mut gilrs)
+                    .map(|r| crate::media::gamepad::build_state(&r));
+                let now = Instant::now();
+                let should_send = match (state, last_sent) {
+                    (Some(s), Some(prev)) => {
+                        s != prev || now.duration_since(last_at) >= Duration::from_millis(250)
+                    }
+                    (Some(_), None) => true,
+                    (None, Some(_)) => true, // pad disconnected -> neutral once
+                    (None, None) => false,
+                };
+                if should_send {
+                    let send_state = state.unwrap_or_default();
+                    last_sent = state;
+                    last_at = now;
+                    let ev = crate::protocol::InputEvent::Gamepad {
+                        buttons: send_state.buttons,
+                        left_trigger: send_state.left_trigger,
+                        right_trigger: send_state.right_trigger,
+                        thumb_lx: send_state.thumb_lx,
+                        thumb_ly: send_state.thumb_ly,
+                        thumb_rx: send_state.thumb_rx,
+                        thumb_ry: send_state.thumb_ry,
+                    };
+                    if let Ok(mut w) = writer_g.lock() {
+                        let _ = write_msg(&mut *w, &ControlMsg::Input { event: ev });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
             }
         });
     }
@@ -590,6 +643,9 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
     }
     if cfg.proto_v2 {
         launch_args.push("--proto-v2".into());
+    }
+    if cfg.gamepad {
+        launch_args.push("--gamepad".into());
     }
     if cfg.simulate_loss_percent > 0 {
         launch_args.push("--simulate-loss".into());

@@ -47,6 +47,9 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
   500 kbit/s–Startwert). Testbar per `parsrust client --simulate-loss <pct>`
   (`scripts/test-loss-recovery.ps1`).
 - **Eingaben**: Absolute Maus (normalisiert 0..1, auflösungsunabhängig),
+  Gamepad-Durchleitung per `--gamepad` beidseitig (Client pollt per
+  gilrs/XInput; Host-Seite braucht für ein echtes virtuelles Pad den
+  ViGEmBus-Treiber — ohne Treiber läuft ein Mock-Sink mit Zähler),
   Maus-Buttons, Wheel, **relative Maus für FPS** (ScrollLock toggelt rohe
 Pixel-Deltas ohne Clamping/zentrierte Warp-Störung, Esc beendet den Modus),
 **Cursor-Sync**: der Client zeigt Form/Sichtbarkeit des Host-Cursors

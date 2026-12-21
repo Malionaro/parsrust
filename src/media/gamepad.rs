@@ -199,6 +199,9 @@ pub fn poll_first_pad(gilrs: &mut gilrs::Gilrs) -> Option<RawPadInput> {
 /// Host-side destination for virtual-pad states (ViGEm sink, or a test mock).
 pub trait PadSink: Send {
     fn update(&mut self, state: &GamepadState) -> anyhow::Result<()>;
+    fn update_count(&self) -> u64 {
+        0
+    }
 }
 
 /// Sink that discards every state (pad input not forwarded to the host).
@@ -218,6 +221,9 @@ impl PadSink for NullPadSink {
         self.update_count = self.update_count.saturating_add(1);
         Ok(())
     }
+    fn update_count(&self) -> u64 {
+        self.update_count
+    }
 }
 
 /// Test sink: remembers the last state seen and how many updates arrived.
@@ -232,6 +238,9 @@ impl PadSink for MockPadSink {
         self.last = Some(*state);
         self.updates = self.updates.saturating_add(1);
         Ok(())
+    }
+    fn update_count(&self) -> u64 {
+        self.updates
     }
 }
 
