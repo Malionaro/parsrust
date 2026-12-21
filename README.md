@@ -32,6 +32,12 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
   der Host Stille-Keepalive-Frames. Per `--no-audio` beidseitig abschaltbar.
   Der Testmuster-Host sendet stattdessen einen deterministischen 440-Hz-Ton
   (RMS 0,354) für reproduzierbare Tests.
+- **Adaptive Bitrate + FEC**: XOR-Parity pro 10er-Gruppe (~10 % Overhead)
+  stellt einzelne Paketverluste ohne Wartezeit wieder her. Der Client meldet
+  ~1×/s `Feedback{completed, dropped, decode_errors}`; der Host regelt die
+  Encoder-Bitrate in 20-%-Schritten herunter (Hysterese + Cooldown, Clamp
+  500 kbit/s–Startwert). Testbar per `parsrust client --simulate-loss <pct>`
+  (`scripts/test-loss-recovery.ps1`).
 - **Eingaben**: Absolute Maus (normalisiert 0..1, auflösungsunabhängig),
   Maus-Buttons, Wheel, komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
   Pfeile, Modifier …) — auf dem Host per [enigo](https://crates.io/crates/enigo)

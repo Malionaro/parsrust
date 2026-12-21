@@ -110,6 +110,25 @@ channels, payload_len, session_id) + ein Opus-Paket (≤1200 Byte, 48 kHz Stereo
   `--no-audio` am Client, sonst Feedbackschleife.
 - Negotiation: `Hello.audio` / `Welcome.audio` (beide Seiten müssen zustimmen).
 
+### Adaptive Bitrate + FEC (Issue #6)
+
+- **FEC**: `fragment()` sendet pro 10 Datenfragmenten ein XOR-Parity-Paket
+  (Flag `0x02`, Payload = [orig. Länge des letzten Fragments u16][XOR] ≤ 1202 B).
+  Der Reassembler speichert Parity pro Gruppe und rekonstruiert exakt **einen**
+  fehlenden Fragment-Index (auch wenn Parity vor den Daten ankommt oder das
+  letzte Datenfragment erst danach eintrifft). Overhead ≈ 10 %.
+- **Feedback-Loop**: Client sendet ~1×/s `Feedback{frames_completed,
+  frames_dropped, keyframe_requests, decode_errors}` (Zähler, keine Raten).
+  Der Host-`BitrateController` vergleicht Fenster-Deltas: Verlust > 5 % oder
+  Decoder-Fehler → −20 % (Cooldown 2 s); Verlust < 1 % an 3 Fenstern in Folge
+  → +15 %; 1–5 % = Totzone (Hysterese). Clamp 500 kbit/s … Startwert.
+  Der Send-Thread übernimmt Zielwerte per `AtomicU64` (`VideoEncoder::set_bitrate`
+  baut den Encoder neu; erstes Frame danach ist IDR).
+- **Testbarkeit**: `client --simulate-loss <pct>` verwirft deterministisch
+  (LCG) so viele Video-Pakete auf dem Empfangsweg. `scripts/test-loss-recovery.ps1`
+  beweist: 15 % Verlust → Frames kommen weiter an, Host-Log zeigt die
+  Bitrate-Schritte (10000 → 8000 → 6400 → 5120 kbit/s).
+
 ### Reassembler-Regeln (`protocol::Reassembler`, pure Logik, unit-getestet)
 
 - Validierung **vor** Allokation: Magic, Längen, `frag_count ≤ 3496`,

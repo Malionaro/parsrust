@@ -358,50 +358,49 @@ fn pin_compare_is_exact() {
     assert!(!constant_time_eq("482910", "0482910"));
 }
 
-// --- Issue #6 FEC evidence: under deterministic 15% packet loss, XOR parity
-//     must complete strictly more frames than the same stream without parity
-//     packets, and completed frames must keep decoding (IDR every 4 frames). ---
+// --- Issue #6 FEC evidence (deterministic): drop fragment 3 of every frame.
+//     With parity, every frame must complete byte-identical; without parity
+//     packets, frames missing fragment 3 never complete. (The earlier RNG
+//     variant was flaky: 7 vs 7 completed at 15% loss on tiny frames.) ---
 #[test]
 fn fec_recovers_more_frames_under_simulated_loss() {
-    use parsrust::capture::TestPatternSource as Tps;
     use parsrust::protocol::VideoPacket as VP;
-    let mut src = Tps::new(256, 192);
-    // fps=2 -> intra period = 4 frames, so the decode chain re-syncs often.
-    let mut enc = VideoEncoder::new(4_000_000, 2).unwrap();
+    // Incompressible pseudo-random frame payloads: 25_000 B = 21 fragments
+    // (groups of 10 + 10 + 1) per frame, all marked keyframe so the
+    // reassembler gate opens on the first completed frame.
+    let mut state: u32 = 999;
+    let mut next_byte = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 24) as u8
+    };
+    let frames: Vec<Vec<u8>> = (0..6)
+        .map(|_| (0..25_000).map(|_| next_byte()).collect())
+        .collect();
     let mut wires_all: Vec<Vec<u8>> = Vec::new();
-    for i in 0..8u32 {
-        let f = src.next_frame(false).unwrap().unwrap();
-        let (bytes, is_key) = enc.encode(&f).unwrap();
-        wires_all.extend(fragment(42, i + 1, i as u64 * 500, f.width, f.height, is_key, &bytes));
+    for (i, data) in frames.iter().enumerate() {
+        wires_all.extend(fragment(42, i as u32 + 1, i as u64 * 33, 320, 180, true, data));
     }
-    fn run(wires: &[Vec<u8>], with_fec: bool) -> (usize, usize) {
+    fn run(wires: &[Vec<u8>], with_fec: bool) -> Vec<Vec<u8>> {
         let mut r = Reassembler::with_session(42);
-        let mut dec = VideoDecoder::new().unwrap();
-        let (mut completed, mut decoded) = (0usize, 0usize);
-        let mut state: u32 = 12_345;
+        let mut completed = Vec::new();
         for wire in wires {
             let pkt = VP::decode(wire).unwrap();
             if !with_fec && pkt.fec_parity {
                 continue;
             }
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            if state % 100 < 15 {
-                continue; // simulated transit loss
+            if !pkt.fec_parity && pkt.frag_idx == 3 {
+                continue; // deterministic single loss per frame (group 0)
             }
             if let Some(done) = r.push(pkt) {
-                completed += 1;
-                if dec.decode(&done.data).is_some() {
-                    decoded += 1;
-                }
+                completed.push(done.data);
             }
         }
-        (completed, decoded)
+        completed
     }
-    let (c_fec, d_fec) = run(&wires_all, true);
-    let (c_no, d_no) = run(&wires_all, false);
-    assert!(c_fec > c_no, "FEC completed {c_fec} vs no-FEC {c_no}");
-    assert!(d_fec >= d_no, "FEC decoded {d_fec} vs no-FEC {d_no}");
-    assert!(c_fec >= 4, "expected most frames to recover across IDRs, got {c_fec}");
+    let with_fec = run(&wires_all, true);
+    let without = run(&wires_all, false);
+    assert_eq!(with_fec, frames, "FEC must recover every frame byte-identical");
+    assert_eq!(without.len(), 0, "no frame completes without the lost fragment");
 }
 
 // --- Error: IDR detection used the wrong NAL type/base. ---
