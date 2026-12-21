@@ -23,6 +23,12 @@ public sealed partial class MainPage : Page
     private bool _inViewer;
     private float _lastNx = -1, _lastNy = -1;
     private bool _settingsLoaded;
+    private bool _cursorInsideViewer;
+    private bool _remoteCursorVisible = true;
+    private bool _hasCustomCursor;
+    private double _cursorX, _cursorY;
+    private int _cursorHotX, _cursorHotY;
+    private SoftwareBitmapSource? _cursorSbs;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -445,6 +451,7 @@ public sealed partial class MainPage : Page
             _session?.Dispose();
             _session = new BackendSession();
             _session.FrameReceived += OnFrameReceived;
+            _session.CursorReceived += OnCursorReceived;
             _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
                 DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
@@ -472,6 +479,12 @@ public sealed partial class MainPage : Page
         _sbs = null;
         _fw = _fh = 0;
         _lastNx = _lastNy = -1;
+        _remoteCursorVisible = true;
+        _hasCustomCursor = false;
+        _cursorHotX = _cursorHotY = 0;
+        RemoteCursorImage.Source = null;
+        RemoteCursorImage.Visibility = Visibility.Collapsed;
+        FallbackCursor.Visibility = Visibility.Collapsed;
         MainNav.Visibility = Visibility.Collapsed;
         ViewerGrid.Visibility = Visibility.Visible;
         TxtViewerStatus.Text = $"Verbinde mit {host} …";
@@ -484,6 +497,12 @@ public sealed partial class MainPage : Page
         _session?.Dispose();
         _session = null;
         _sbs = null;
+        _cursorSbs = null;
+        _hasCustomCursor = false;
+        _cursorInsideViewer = false;
+        RemoteCursorImage.Source = null;
+        RemoteCursorImage.Visibility = Visibility.Collapsed;
+        FallbackCursor.Visibility = Visibility.Collapsed;
         VideoImage.Source = null;
         _inViewer = false;
         ViewerGrid.Visibility = Visibility.Collapsed;
@@ -640,6 +659,129 @@ public sealed partial class MainPage : Page
         _lastNy = ny;
         _session?.SendInput(FormattableString.Invariant(
             $"{{\"kind\":\"mouse_move\",\"x\":{nx:0.####},\"y\":{ny:0.####}}}"));
+    }
+
+    private void UpdateCursorPosition()
+    {
+        if (!_inViewer || !_cursorInsideViewer || !_remoteCursorVisible)
+        {
+            RemoteCursorImage.Visibility = Visibility.Collapsed;
+            FallbackCursor.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (_hasCustomCursor && RemoteCursorImage.Source != null)
+        {
+            Canvas.SetLeft(RemoteCursorImage, _cursorX - _cursorHotX);
+            Canvas.SetTop(RemoteCursorImage, _cursorY - _cursorHotY);
+            RemoteCursorImage.Visibility = Visibility.Visible;
+            FallbackCursor.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            Canvas.SetLeft(FallbackCursor, _cursorX);
+            Canvas.SetTop(FallbackCursor, _cursorY);
+            FallbackCursor.Visibility = Visibility.Visible;
+            RemoteCursorImage.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ViewerGrid_PointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _cursorInsideViewer = true;
+        var pos = e.GetCurrentPoint(CursorOverlay).Position;
+        _cursorX = pos.X;
+        _cursorY = pos.Y;
+        UpdateCursorPosition();
+    }
+
+    private void ViewerGrid_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _cursorInsideViewer = false;
+        UpdateCursorPosition();
+    }
+
+    private void ViewerGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_inViewer) return;
+        _cursorInsideViewer = true;
+        var pos = e.GetCurrentPoint(CursorOverlay).Position;
+        _cursorX = pos.X;
+        _cursorY = pos.Y;
+        UpdateCursorPosition();
+    }
+
+    private void OnCursorReceived(bool visible, string shapeJson)
+    {
+        DispatcherQueue.TryEnqueue(() => _ = ApplyCursorAsync(visible, shapeJson));
+    }
+
+    private async Task ApplyCursorAsync(bool visible, string shapeJson)
+    {
+        _remoteCursorVisible = visible;
+        if (!visible)
+        {
+            UpdateCursorPosition();
+            return;
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(shapeJson);
+            var root = doc.RootElement;
+            var kind = root.TryGetProperty("kind", out var k) ? k.GetString() : "icon";
+            if (kind == "custom")
+            {
+                var w = root.GetProperty("w").GetInt32();
+                var h = root.GetProperty("h").GetInt32();
+                var hx = root.TryGetProperty("hotspot_x", out var hxp) ? hxp.GetInt32() : 0;
+                var hy = root.TryGetProperty("hotspot_y", out var hyp) ? hyp.GetInt32() : 0;
+                var b64 = root.GetProperty("rgba_b64").GetString() ?? "";
+                var rgba = Convert.FromBase64String(b64);
+                if (w > 0 && h > 0 && rgba.Length == w * h * 4)
+                {
+                    // Convert straight RGBA8 -> premultiplied BGRA8 for SoftwareBitmapSource.
+                    for (var i = 0; i + 3 < rgba.Length; i += 4)
+                    {
+                        var r = rgba[i];
+                        var g = rgba[i + 1];
+                        var b = rgba[i + 2];
+                        var a = rgba[i + 3];
+                        rgba[i] = (byte)((b * a + 127) / 255);
+                        rgba[i + 1] = (byte)((g * a + 127) / 255);
+                        rgba[i + 2] = (byte)((r * a + 127) / 255);
+                        rgba[i + 3] = a;
+                    }
+                    IBuffer detached;
+                    using (var writer = new DataWriter())
+                    {
+                        writer.WriteBytes(rgba);
+                        detached = writer.DetachBuffer();
+                    }
+                    using var bmp = SoftwareBitmap.CreateCopyFromBuffer(
+                        detached, BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Premultiplied);
+                    var sbs = new SoftwareBitmapSource();
+                    await sbs.SetBitmapAsync(bmp);
+                    _cursorSbs = sbs;
+                    RemoteCursorImage.Width = w;
+                    RemoteCursorImage.Height = h;
+                    RemoteCursorImage.Source = sbs;
+                    _cursorHotX = hx;
+                    _cursorHotY = hy;
+                    _hasCustomCursor = true;
+                }
+            }
+            else
+            {
+                _hasCustomCursor = false;
+                _cursorHotX = 0;
+                _cursorHotY = 0;
+                RemoteCursorImage.Source = null;
+            }
+        }
+        catch
+        {
+            _hasCustomCursor = false;
+        }
+        UpdateCursorPosition();
     }
 
     private void VideoImage_PointerMoved(object sender, PointerRoutedEventArgs e)

@@ -21,6 +21,8 @@ public sealed class BackendSession : IDisposable
 
     /// seq, width, height, RGBA bytes (raised on the pipe reader thread).
     public event Action<uint, int, int, byte[]>? FrameReceived;
+    /// Remote cursor state JSON forwarded from host (visible + shape).
+    public event Action<bool, string>? CursorReceived;
     /// Raised when the pipe/backend goes away (not on intentional Stop()).
     public event Action<string>? SessionEnded;
     /// Backend stdout/stderr lines (diagnostics).
@@ -129,6 +131,19 @@ public sealed class BackendSession : IDisposable
                 string? line;
                 while ((line = await _proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false)) != null)
                 {
+                    if (line.StartsWith("PARSRUST_CURSOR:", StringComparison.Ordinal))
+                    {
+                        var json = line["PARSRUST_CURSOR:".Length..];
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(json);
+                            var visible = !doc.RootElement.TryGetProperty("visible", out var v) || v.GetBoolean();
+                            var shapeJson = doc.RootElement.TryGetProperty("shape", out var s) ? s.GetRawText() : "{}";
+                            CursorReceived?.Invoke(visible, shapeJson);
+                        }
+                        catch { }
+                        continue;
+                    }
                     if (line.Contains("Fehler") || line.Contains("lehnt ab"))
                         _lastErrorLine = line;
                     LogLine?.Invoke(line);

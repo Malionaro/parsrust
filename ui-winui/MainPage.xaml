@@ -291,12 +291,21 @@
         </NavigationView>
 
         <!-- ============================= VIDEO ============================= -->
-        <Grid x:Name="ViewerGrid" Visibility="Collapsed" Background="Black">
+        <Grid x:Name="ViewerGrid" Visibility="Collapsed" Background="Black"
+              PointerEntered="ViewerGrid_PointerEntered"
+              PointerExited="ViewerGrid_PointerExited"
+              PointerMoved="ViewerGrid_PointerMoved">
             <Image x:Name="VideoImage" Stretch="Uniform"
                    PointerMoved="VideoImage_PointerMoved"
                    PointerPressed="VideoImage_PointerPressed"
                    PointerReleased="VideoImage_PointerReleased"
                    PointerWheelChanged="VideoImage_PointerWheelChanged" />
+            <Canvas x:Name="CursorOverlay" IsHitTestVisible="False">
+                <Image x:Name="RemoteCursorImage" Stretch="None" IsHitTestVisible="False" Visibility="Collapsed" />
+                <Path x:Name="FallbackCursor" IsHitTestVisible="False" Visibility="Collapsed"
+                      Data="M 0,0 L 0,16 L 4,12.5 L 7,18.5 L 9.5,17.2 L 6.5,11.2 L 11.5,11.2 Z"
+                      Fill="White" Stroke="Black" StrokeThickness="1.2" />
+            </Canvas>
             <Button x:Name="BtnDisconnect" Content="Trennen" Margin="16"
                     HorizontalAlignment="Left" VerticalAlignment="Top"
                     Click="BtnDisconnect_Click" />

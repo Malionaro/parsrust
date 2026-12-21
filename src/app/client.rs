@@ -369,6 +369,7 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
         let stats2 = stats.clone();
         let stop2 = stop.clone();
         let proxy2 = proxy.clone();
+        let external_ui = cfg.frame_pipe.is_some();
         std::thread::spawn(move || {
             loop {
                 match reader.read_msg_result() {
@@ -377,7 +378,16 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                         stats2.host_frames_sent.store(frames_sent, Ordering::Relaxed);
                     }
                     Ok(Some(ControlMsg::Cursor { visible, shape })) => {
-                        if let Some(p) = &proxy2 {
+                        if external_ui {
+                            if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                                "visible": visible,
+                                "shape": shape,
+                            })) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_CURSOR:{json}");
+                                let _ = out.flush();
+                            }
+                        } else if let Some(p) = &proxy2 {
                             let _ = p.send_event(UserEvent::Cursor { visible, shape });
                         }
                     }
