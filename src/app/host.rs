@@ -232,8 +232,37 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
         println!("  WARNUNG : --auto-accept aktiv (kein Operator-Prompt, nur fuer Tests!)");
     }
     println!("  Client  : parsrust client --host {ip}:{port} --pin {initial_pin}");
-    println!("  ACHTUNG : Verkehr ist UNVERSCHLUESSELT - nur im vertrauten LAN nutzen, nicht ins Internet!");
+    if cfg.proto_v2 {
+        println!("  Internet: mit Proto-v2 verschluesselt; ueber Portweiterleitung (TCP+UDP {port}) oder VPN (Tailscale/WireGuard) erreichbar.");
+    } else {
+        println!("  ACHTUNG : Verkehr ist UNVERSCHLUESSELT - nur im vertrauten LAN nutzen, nicht ins Internet!");
+    }
     std::io::stdout().flush().ok();
+
+    // Best-effort public IPv4 (for manual port-forward setups): a plain
+    // HTTP GET against ipify in a side thread; silently absent offline.
+    fn public_ipv4() -> Option<String> {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpStream, ToSocketAddrs as _};
+        let mut addrs = ("api.ipify.org", 80u16).to_socket_addrs().ok()?;
+        let addr = addrs.next()?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        stream.write_all(b"GET / HTTP/1.0\r\nHost: api.ipify.org\r\n\r\n").ok()?;
+        let mut resp = String::new();
+        std::io::Read::by_ref(&mut stream).take(4096).read_to_string(&mut resp).ok()?;
+        let body = resp.rsplit("\r\n").next()?.trim();
+        body.parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string())
+    }
+    {
+        let port_c = port;
+        std::thread::spawn(move || {
+            if let Some(public_ip) = public_ipv4() {
+                println!("  Internet: {public_ip}:{port_c} (Portweiterleitung TCP+UDP {port_c} am Router noetig, oder VPN/Tailscale nutzen)");
+                std::io::stdout().flush().ok();
+            }
+        });
+    }
 
     let busy = Arc::new(AtomicBool::new(false));
     let start = Instant::now();

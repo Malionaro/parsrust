@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
@@ -119,6 +120,7 @@ public sealed partial class MainPage : Page
             _session?.Dispose();
             _session = new BackendSession();
             _session.FrameReceived += OnFrameReceived;
+            _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
                 DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
             _session.StartClient(
@@ -161,6 +163,20 @@ public sealed partial class MainPage : Page
         MainNav.Visibility = Visibility.Visible;
         TxtStatus.Text = status;
         SelectNav("pc");
+        var isError = status.Contains("Fehler", StringComparison.OrdinalIgnoreCase) ||
+                      status.Contains("falsch", StringComparison.OrdinalIgnoreCase) ||
+                      status.Contains("abgelehnt", StringComparison.OrdinalIgnoreCase) ||
+                      status.Contains("nicht erreichbar", StringComparison.OrdinalIgnoreCase);
+        if (isError)
+        {
+            ShowError("Verbinden fehlgeschlagen", status);
+            if (Application.Current.Resources["SystemFillColorCriticalBrush"] is Brush critical)
+                TxtStatus.Foreground = critical;
+        }
+        else if (Application.Current.Resources["AccentTextFillColorPrimaryBrush"] is Brush accent)
+        {
+            TxtStatus.Foreground = accent;
+        }
     }
 
     private void BtnDisconnect_Click(object sender, RoutedEventArgs e)
@@ -168,24 +184,88 @@ public sealed partial class MainPage : Page
 
     // Runs on the pipe reader thread; the actual bitmap upload happens on
     // the UI thread via the dispatcher.
+    private static readonly object LogLock = new();
+    private static bool _loggedFirstFrame;
+
+    private static void AppendLog(string line)
+    {
+        try
+        {
+            lock (LogLock)
+            {
+                File.AppendAllText(
+                    Path.Combine(AppContext.BaseDirectory, "parsrust-ui.log"),
+                    $"{DateTime.Now:HH:mm:ss} {line}\n");
+            }
+        }
+        catch { }
+    }
+
+    // Frame display is serialized through a one-slot mailbox: at most one
+    // SetBitmapAsync is ever in flight (concurrent calls fail with
+    // 0x800710DD), newer frames simply replace a still-waiting one.
+    private readonly object _frameGate = new();
+    private bool _frameInFlight;
+    private (byte[] Rgba, int W, int H)? _pendingFrame;
+    private int _frameErrorCount;
+
     private void OnFrameReceived(uint seq, int w, int h, byte[] rgba)
     {
-        DispatcherQueue.TryEnqueue(() => _ = ShowFrameAsync(rgba, w, h));
+        if (!_loggedFirstFrame)
+        {
+            _loggedFirstFrame = true;
+            AppendLog($"first frame seq={seq} {w}x{h} bytes={rgba.Length}");
+        }
+        // SoftwareBitmapSource only accepts BGRA8: swap R/B here on the
+        // reader thread (the array is exclusively ours at this point).
+        for (var i = 0; i + 2 < rgba.Length; i += 4)
+            (rgba[i], rgba[i + 2]) = (rgba[i + 2], rgba[i]);
+        lock (_frameGate)
+        {
+            if (_frameInFlight)
+            {
+                _pendingFrame = (rgba, w, h);
+                return;
+            }
+            _frameInFlight = true;
+        }
+        DispatcherQueue.TryEnqueue(() => _ = PumpFramesAsync(rgba, w, h));
+    }
+
+    private async Task PumpFramesAsync(byte[] rgba, int w, int h)
+    {
+        var current = (rgba, w, h);
+        while (true)
+        {
+            await ShowFrameAsync(current.rgba, current.w, current.h);
+            (byte[] Rgba, int W, int H)? next;
+            lock (_frameGate)
+            {
+                next = _pendingFrame;
+                _pendingFrame = null;
+                if (next == null) _frameInFlight = false;
+            }
+            if (next == null) break;
+            current = next.Value;
+        }
     }
 
     private async Task ShowFrameAsync(byte[] rgba, int w, int h)
     {
         if (!_inViewer) return;
+        SoftwareBitmap? bitmap = null;
         try
         {
+            // In-memory DataWriter: WriteBytes copies synchronously into the
+            // buffer; DetachBuffer yields it directly (FlushAsync on the
+            // default in-memory writer fails with 0x800710DD).
             IBuffer detached;
             using (var writer = new DataWriter())
             {
                 writer.WriteBytes(rgba);
-                await writer.FlushAsync();
                 detached = writer.DetachBuffer();
             }
-            var bitmap = SoftwareBitmap.CreateCopyFromBuffer(detached, BitmapPixelFormat.Rgba8, w, h);
+            bitmap = SoftwareBitmap.CreateCopyFromBuffer(detached, BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Ignore);
             if (_sbs == null || _fw != w || _fh != h)
             {
                 _sbs = new SoftwareBitmapSource();
@@ -194,12 +274,19 @@ public sealed partial class MainPage : Page
                 _fh = h;
             }
             await _sbs.SetBitmapAsync(bitmap);
-            bitmap.Dispose();
             TxtViewerStatus.Text = $"{w}×{h}";
         }
-        catch
+        catch (Exception ex)
         {
-            // Viewer was closed while a frame was in flight.
+            if (_frameErrorCount < 5)
+            {
+                _frameErrorCount++;
+                AppendLog($"ShowFrameAsync failed ({w}x{h}): {ex}");
+            }
+        }
+        finally
+        {
+            bitmap?.Dispose();
         }
     }
 

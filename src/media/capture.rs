@@ -404,6 +404,10 @@ mod tests {
     #[test]
     fn encode_dims_cases() {
         assert_eq!(encode_dims(3840, 1080, 1920), (1920, 540));
+        // Native mode (default): every resolution passes through, incl. ultrawide.
+        assert_eq!(encode_dims(3840, 1080, 0), (3840, 1080));
+        assert_eq!(encode_dims(3440, 1440, 0), (3440, 1440));
+        assert_eq!(encode_dims(5120, 1440, 0), (5120, 1440));
         assert_eq!(encode_dims(1920, 1080, 0), (1920, 1080));
         assert_eq!(encode_dims(641, 481, 0), (640, 480));
         assert_eq!(encode_dims(1280, 720, 1920), (1280, 720));

@@ -134,6 +134,31 @@ parsrust todo    # Terminal-UI: j/k, Space, a, d, q
 Im Client-Fenster rechts die Checkboxen anklicken (Sidebar-Klicks werden
 lokal verbraucht und **nicht** als ferngesteuerte Maus weitergeschickt).
 
+### Über Internet verbinden (anderes Netzwerk)
+
+Der Host zeigt beim Start seine öffentliche IP an (`Internet: <IP>:47990`).
+Damit ein Client aus einem anderen Netz verbinden kann, gibt es zwei Wege:
+
+1. **Portweiterleitung am Router**: TCP **und** UDP 47990 auf die LAN-IP des
+   Host-PCs weiterleiten. Der Client trägt dann die öffentliche IP ein
+   (`parsrust client --host <öffentliche-IP>:47990 --pin <PIN>` oder im
+   WinUI-Frontend unter „Computers“ manuell). Windows-Firewall für das
+   (private) Netzwerk muss den Port erlauben.
+2. **VPN (empfohlen, keine offene Ports)**: Host und Client z. B. per
+   Tailscale oder WireGuard verbinden und zur VPN-IP des Hosts verbinden —
+   läuft dann wie im LAN, mDNS-Discovery inklusive.
+
+- Sicherheit: Standard ist Protokoll v2 (Noise-IK-verschlüsselt). **Niemals**
+  `--no-proto-v2` über das Internet verwenden, PIN geheim halten und den
+  Operator-Prompt am Host nicht mit `--auto-accept` abschalten.
+- Grenzen: Es gibt (noch) kein zentrales Relay/NAT-Traversal wie bei Parsec
+  und kein UPnP-Auto-Portmapping — ohne Portweiterleitung oder VPN ist der
+  Host aus fremden Netzen nicht erreichbar. mDNS-Discovery funktioniert nur
+  im lokalen Netz.
+- Auflösung: Der Host streamt standardmäßig in **nativer Auflösung** jeder
+  Anzeige (auch Ultrawide, z. B. 3840×1080); mit `--max-width 1920` lässt
+  sich die Breite zum Bandbreitesparen begrenzen.
+
 ## Projektstruktur
 
 Nachvollziehbar aufgebaut — Einstieg ist `src/main.rs` (nur CLI), die Logik

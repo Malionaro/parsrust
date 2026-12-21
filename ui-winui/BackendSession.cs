@@ -13,6 +13,7 @@ public sealed record DiscoveredHost(string Instance, string Addr);
 public sealed class BackendSession : IDisposable
 {
     private Process? _proc;
+    private volatile string? _lastErrorLine;
     private StreamWriter? _stdin;
     private readonly object _stdinLock = new();
     private CancellationTokenSource? _cts;
@@ -104,6 +105,7 @@ public sealed class BackendSession : IDisposable
 
         _proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"Backend nicht gestartet: {backend}");
+        LogLine?.Invoke($"backend started pid={_proc.Id} pipe={pipeName}");
         _stdin = new StreamWriter(_proc.StandardInput.BaseStream, new UTF8Encoding(false))
         {
             AutoFlush = true,
@@ -117,7 +119,11 @@ public sealed class BackendSession : IDisposable
             {
                 string? line;
                 while ((line = await _proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false)) != null)
+                {
+                    if (line.Contains("Fehler") || line.Contains("lehnt ab"))
+                        _lastErrorLine = line;
                     LogLine?.Invoke(line);
+                }
             }
             catch { /* pipe/process going away */ }
         }, ct);
@@ -127,9 +133,31 @@ public sealed class BackendSession : IDisposable
             {
                 string? line;
                 while ((line = await _proc.StandardError.ReadLineAsync(ct).ConfigureAwait(false)) != null)
+                {
+                    if (line.Contains("Fehler") || line.Contains("lehnt ab"))
+                        _lastErrorLine = line;
                     LogLine?.Invoke(line);
+                }
             }
             catch { /* pipe/process going away */ }
+        }, ct);
+        // Process-exit watcher: surfaces backend failures (wrong PIN, host
+        // unreachable, ...) in the UI instead of hanging on "Verbinde ...".
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+                // Give the output readers a moment to deliver the final
+                // error line (e.g. "Fehler: Host lehnt ab: Falsche PIN").
+                await Task.Delay(350, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+                SessionEnded?.Invoke(_lastErrorLine
+                    ?? $"Das Backend wurde beendet (Code {_proc.ExitCode}).");
+            }
+            catch (OperationCanceledException) { }
+            catch { }
         }, ct);
         _ = Task.Run(() => PipeLoop(pipeName, ct), ct);
     }
@@ -138,26 +166,31 @@ public sealed class BackendSession : IDisposable
     {
         try
         {
-            var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.In,
-                PipeOptions.Asynchronous);
-            _pipe = pipe;
-            // The Rust side creates the pipe after the TCP welcome; retry.
-            var connected = false;
-            for (var i = 0; i < 200 && !ct.IsCancellationRequested; i++)
+            LogLine?.Invoke($"pipe: waiting for {pipeName}");
+            NamedPipeClientStream? pipe = null;
+            // The Rust side creates the pipe after the TCP welcome; retry
+            // with a fresh client stream per attempt (a failed connect
+            // leaves the stream unusable).
+            for (var i = 0; i < 200 && !ct.IsCancellationRequested && pipe == null; i++)
             {
+                if (_proc?.HasExited == true) return; // watcher reports the error
+                var attempt = new NamedPipeClientStream(".", pipeName, PipeDirection.In,
+                    PipeOptions.Asynchronous);
                 try
                 {
-                    pipe.ConnectAsync(ct).GetAwaiter().GetResult();
-                    connected = true;
-                    break;
+                    attempt.ConnectAsync(250, ct).GetAwaiter().GetResult();
+                    pipe = attempt;
                 }
-                catch (OperationCanceledException) { return; }
-                catch (TimeoutException) { Thread.Sleep(50); }
-                catch (IOException) { Thread.Sleep(50); }
+                catch (OperationCanceledException) { attempt.Dispose(); return; }
+                catch (TimeoutException) { attempt.Dispose(); }
+                catch (IOException) { attempt.Dispose(); Thread.Sleep(50); }
             }
-            if (!connected) return;
+            if (pipe == null) return;
+            _pipe = pipe;
+            LogLine?.Invoke("pipe: connected");
 
             var header = new byte[12];
+            var firstFrame = true;
             while (!ct.IsCancellationRequested)
             {
                 pipe.ReadExactly(header);
@@ -168,6 +201,11 @@ public sealed class BackendSession : IDisposable
                 if (len != (uint)(w * h * 4)) break;
                 var payload = new byte[len];
                 pipe.ReadExactly(payload);
+                if (firstFrame)
+                {
+                    firstFrame = false;
+                    LogLine?.Invoke($"pipe: first frame seq={seq} {w}x{h}");
+                }
                 FrameReceived?.Invoke(seq, w, h, payload);
             }
         }

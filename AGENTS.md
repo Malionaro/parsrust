@@ -90,3 +90,6 @@ tests/regression.rs, scripts/*.ps1|py, docs/ARCHITECTURE.md, README.md, TODO.md
 2. Gamepad-Modul verdrahten (host PadSink + client Polling-Thread) — **vorher Nutzer-Entscheidung zu ViGEm-Treiber einholen** (s. #8).
 3. ~~TLS Phase 1+2~~ (erledigt, Default v2: TCP Noise-IK + UDP PSR2/PSA2 mit Replay-Fenster, Secure-Loopback-E2E OK). Offen nur noch: WDP-ACL-Härtung der Key-Dateien.
 4. #4-Folge: AMF/QSV hinter derselben Fassade, Zero-Copy-D3D11 optional.
+5. WinUI-3-Frontend (`ui-winui/`, CleanHotspot-Stil) ist der Haupt-Client: Video per Named Pipe (`--frame-pipe`, Bgra8-SoftwareBitmap, serialisierte Anzeige), Eingaben als JSON über stdin. Verifiziert: Computers/Einstellungen, falsche PIN → Fehlermeldung im UI, natives Ultrawide (3840×1080) inkl. Maus-Input. Native C-UI in `ui-c/` bleibt Alternative. Offen: Cursor-Overlay im WinUI-Viewer, Host-Start aus der UI.
+6. Internet: Host zeigt öffentliche IP an; Verbindung über Portweiterleitung (TCP+UDP 47990) oder VPN/Tailscale (s. README). Kein Relay/UPnP bisher.
+7. Host-Standard `max_width` ist jetzt nativ (0); `--max-width 1920` begrenzt weiter. `ui-winui/bin|obj` per `.gitignore` + `git rm --cached` aus dem Repo entfernt.

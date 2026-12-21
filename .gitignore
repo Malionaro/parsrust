@@ -5,3 +5,10 @@
 .DS_Store
 Thumbs.db
 *.log
+/ParsRust.exe
+/ParsRustUI.exe
+*.obj
+.vscode/
+ui-winui/bin/
+ui-winui/obj/
+ui-c/*.exe

@@ -37,8 +37,8 @@ enum Command {
         /// Testmuster streamen statt echter Bildschirmaufnahme (fuer Tests/CI)
         #[arg(long)]
         test_pattern: bool,
-        /// Maximale Capture-Breite (0 = nativ)
-        #[arg(long, default_value_t = 1920)]
+        /// Maximale Capture-Breite (0 = native Aufloesung, Standard; z.B. 1920 zum Begrenzen)
+        #[arg(long, default_value_t = 0)]
         max_width: u32,
         /// Nach N Sekunden beenden (0 = endlos, fuer automatische Tests)
         #[arg(long, default_value_t = 0)]
