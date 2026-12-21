@@ -24,6 +24,10 @@ pub struct ClientStats {
     pub keyframe_requests: AtomicU64,
     pub decode_errors: AtomicU64,
     pub simulated_drops: AtomicU64,
+    /// UDP packets dropped because their source IP != TCP peer IP (pinning).
+    pub foreign_drops: AtomicU64,
+    pub packets_received: AtomicU64,
+    pub frames_completed: AtomicU64,
     pub host_frames_sent: AtomicU64,
     /// host fps as f32 bits
     pub host_fps: AtomicU64,

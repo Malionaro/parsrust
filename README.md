@@ -66,7 +66,7 @@ komplette Tastatur (Buchstaben, Ziffern, F-Tasten,
 
 ## Nicht enthalten (Roadmap)
 
-Hardware-Encoding (NVENC/AMF/QSV), Gamepad (ViGEm),
+Gamepad (ViGEm),
 Cursor-Form-Sync (DXGI-Frames enthalten keinen Cursor),
 Multi-Monitor, Verschlüsselung. Der Stand ist in
 [`TODO.md`](TODO.md) und als GitHub-Issues nachvollziehbar.
@@ -176,7 +176,9 @@ ParsRust/
 - **Unverschlüsselt (v1).** Bildschirminhalt, Eingaben und PIN sind im Klartext
   lesbar. Nur im vertrauten LAN/Loopback nutzen, **kein Port-Forwarding**.
 - Die 6-stellige PIN (~20 Bit) ist ein Pairing-Code, kein Passwort.
-  Schutz: 5 Fehlversuche → PIN wird rotiert; der Operator-Prompt am Host ist
+  Schutz: 5 Fehlversuche → PIN-Sperre für 60 s (`--pin-lockout-secs`, auch die
+korrekte PIN wird dann abgelehnt), danach rotiert die PIN; der Client pinnt
+die UDP-Quelle auf die IP des TCP-Handshakes. Der Operator-Prompt am Host ist
   die eigentliche Autorisierung. Nach jeder Session rotiert die PIN.
 - Session-ID im UDP-Header filtert Pakete fremder Sitzungen (Identifier,
   kein MAC — ein Angreifer im Pfad kann weiterhin injizieren; echte

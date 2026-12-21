@@ -195,6 +195,9 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
         let writer2 = writer.clone();
         let proxy2 = proxy.clone();
         let queue2 = playback_queue.clone();
+        // UDP source pinning (Issue #1): video/audio only from the IP the
+        // TCP handshake came from — stray/spoofed LAN packets are dropped.
+        let expected_ip = addr.ip();
         let sim_pct = cfg.simulate_loss_percent;
         std::thread::spawn(move || {
             let mut loss_state: u32 = 0x1234_5678;
@@ -221,7 +224,12 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                     break;
                 }
                 match udp.recv_from(&mut buf) {
-                    Ok((n, _peer)) => {
+                    Ok((n, peer)) => {
+                        stats2.packets_received.fetch_add(1, Ordering::Relaxed);
+                        if peer.ip() != expected_ip {
+                            stats2.foreign_drops.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let magic = if n >= 4 {
                             u32::from_le_bytes(buf[0..4].try_into().unwrap())
                         } else {
@@ -291,6 +299,7 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
                             }
                         } else if let Some(pkt) = VideoPacket::decode(&buf[..n]) {
                             if let Some(done) = reassembler.push(pkt) {
+                                stats2.frames_completed.fetch_add(1, Ordering::Relaxed);
                                 stats2.dropped.store(reassembler.dropped_frames, Ordering::Relaxed);
                                 if let Some(frame) = decoder.decode(&done.data) {
                                     *latest2.lock().unwrap() = Some(frame);
@@ -395,10 +404,14 @@ pub fn run_client(cfg: ClientConfig) -> Result<()> {
             }
         }
         let frames = stats.frames_decoded.load(Ordering::Relaxed);
-        println!("CLIENT_OK frames={frames} dropped={} keyframe_requests={} sim_dropped={}",
+        println!("CLIENT_OK frames={frames} completed={} decode_errors={} dropped={} keyframe_requests={} sim_dropped={} foreign={} packets={}",
+            stats.frames_completed.load(Ordering::Relaxed),
+            stats.decode_errors.load(Ordering::Relaxed),
             stats.dropped.load(Ordering::Relaxed),
             stats.keyframe_requests.load(Ordering::Relaxed),
-            stats.simulated_drops.load(Ordering::Relaxed));
+            stats.simulated_drops.load(Ordering::Relaxed),
+            stats.foreign_drops.load(Ordering::Relaxed),
+            stats.packets_received.load(Ordering::Relaxed));
         let a_samples = stats.audio_samples.load(Ordering::Relaxed);
         let a_energy = f64::from_bits(stats.audio_energy_bits.load(Ordering::Relaxed));
         let a_rms = if a_samples > 0 { (a_energy / a_samples as f64).sqrt() } else { 0.0 };

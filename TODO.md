@@ -20,7 +20,8 @@
 
 ## Offen (Details als GitHub-Issues)
 
-- [ ] Hardware-Encoding NVENC/AMF/QSV
+- [x] Hardware-Encoding NVENC (rusty_nvenc, P3/ULL/VBV=1Frame, --encoder auto|nvenc|openh264 mit Fallback)
+- [x] PIN-Härtung Minimalpaket: 60s-Sperre nach 5 Fehlversuchen (--pin-lockout-secs) + Client-UDP-Quellbindung auf Handshake-IP
 - [ ] Gamepad-Durchleitung (ViGEm)
 - [ ] Cursor-Form/Metadaten synchronisieren (DXGI liefert keinen Cursor)
 - [ ] Verschlüsselte Verbindung (TLS/Noise, Protokoll v2)

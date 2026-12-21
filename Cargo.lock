@@ -2374,6 +2374,7 @@ dependencies = [
  "mdns-sd",
  "openh264",
  "opus",
+ "rusty_nvenc",
  "scrap",
  "serde",
  "serde_json",
@@ -2834,6 +2835,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_nvenc"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a98f4354d89d64eb0892afee32bc06edf1945b6ef1ca0a0e846c3eef457902b8"
 
 [[package]]
 name = "same-file"

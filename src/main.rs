@@ -51,6 +51,12 @@ enum Command {
         /// mDNS-Ankündigung deaktivieren (Standard: an, ohne PIN im TXT)
         #[arg(long = "no-discovery")]
         no_discovery: bool,
+        /// Sekunden PIN-Sperre nach 5 Fehlversuchen (0 = sofort rotieren)
+        #[arg(long, default_value_t = 60)]
+        pin_lockout_secs: u32,
+        /// Encoder-Backend: auto (NVENC mit Software-Fallback), nvenc, openh264
+        #[arg(long, default_value = "auto")]
+        encoder: String,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -101,7 +107,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery } => {
+        Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder } => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -114,6 +120,8 @@ fn main() {
                 audio: !no_audio,
                 capture,
                 discovery: !no_discovery,
+                pin_lockout_secs,
+                encoder,
             })
         }
         Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover } => {

@@ -26,6 +26,9 @@ mdns-sd = "0.23"
 wasapi = "0.28"
 scrap = "0.5"
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+rusty_nvenc = "=0.7.0"
+
 [dev-dependencies]
 winit = "0.30"
 serde_json = "1"

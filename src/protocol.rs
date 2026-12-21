@@ -467,7 +467,14 @@ impl Reassembler {
             })
             .map(|(id, _)| *id)
             .collect();
-        if !stale.is_empty() {
+        // Only a genuinely incomplete *newer* frame closing the gate matters.
+        // Ghost partials behind latest_completed (e.g. a late parity packet
+        // recreating a finished frame) purging must NOT set awaiting_keyframe
+        // — that closed the gate after nearly every frame (regression).
+        if stale
+            .iter()
+            .any(|id| self.latest_completed.map(|lc| *id > lc).unwrap_or(true))
+        {
             self.awaiting_keyframe = true;
         }
         for id in stale {
@@ -494,7 +501,9 @@ impl Reassembler {
         {
             return None;
         }
-        if self.latest_completed.map(|lc| pkt.frame_id < lc).unwrap_or(false) {
+        // Drop anything for an already-completed frame (late parity/data
+        // duplicates must not recreate ghost partials — see stale sweep).
+        if self.latest_completed.map(|lc| pkt.frame_id <= lc).unwrap_or(false) {
             return None;
         }
         // Parity packets carry the *group* size in frag_count, data packets
@@ -512,9 +521,6 @@ impl Reassembler {
                 first_seen: now,
                 parity: HashMap::new(),
             });
-            if entry.frag_count != pkt.frag_count && !pkt.fec_parity {
-                return None;
-            }
             if pkt.fec_parity {
                 // Entry may have been created by this parity packet with
                 // frag_count = group size; a later data packet with the real
@@ -528,10 +534,11 @@ impl Reassembler {
                 );
                 entry.received == entry.frag_count as usize
             } else {
-                // First data packet for a parity-created entry: fix sizing.
+                // First data packet for a parity-created entry: resize to the
+                // real frame count (parity carried only its group size).
                 if entry.parts.iter().all(|p| p.is_none())
                     && entry.received == 0
-                    && (entry.parts.len() as u16) < pkt.frag_count
+                    && entry.parts.len() as u16 != pkt.frag_count
                 {
                     entry.frag_count = pkt.frag_count;
                     entry.parts = vec![None; pkt.frag_count as usize];
@@ -736,6 +743,60 @@ mod tests {
         let p = decoded.iter().find(|p| p.fec_parity).unwrap();
         assert!(p.fec_parity && p.keyframe);
         assert_eq!(p.frag_count, 10);
+    }
+
+    /// Regression: a parity packet arriving AFTER its frame completed must
+    /// not recreate a ghost partial whose later expiry closes the keyframe
+    /// gate (this dropped most P-frames in live streams: 12/180 decoded).
+    #[test]
+    fn late_parity_does_not_close_gate() {
+        let data1: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let wires1 = fragment(0, 1, 0, 640, 360, true, &data1);
+        let pkts1: Vec<VideoPacket> =
+            wires1.iter().map(|w| VideoPacket::decode(w).unwrap()).collect();
+        let mut r = Reassembler::new();
+        let mut done = None;
+        for p in &pkts1[..3] {
+            done = r.push(p.clone()).or(done);
+        }
+        assert!(done.is_some(), "frame 1 completes on its data fragments");
+        assert!(!r.awaiting_keyframe());
+        // Late parity for frame 1: must be ignored completely.
+        assert!(r.push(pkts1[3].clone()).is_none());
+        assert!(!r.awaiting_keyframe(), "ghost parity must not close the gate");
+        // Frame 2 (P-frame) now completes normally.
+        let data2: Vec<u8> = (0..2500u32).map(|i| (i % 241) as u8).collect();
+        let wires2 = fragment(0, 2, 33, 640, 360, false, &data2);
+        let mut done2 = None;
+        for w in &wires2 {
+            if let Some(c) = r.push(VideoPacket::decode(w).unwrap()) {
+                done2 = Some(c);
+            }
+        }
+        assert_eq!(done2.expect("frame 2 completes").data, data2);
+    }
+
+    /// Regression: parity arriving BEFORE any data packet (reordering) must
+    /// not lock the partial into the group size — the first data packet
+    /// resizes it to the real frame count.
+    #[test]
+    fn parity_before_data_resizes_entry() {
+        let data: Vec<u8> = (0..25_000u32).map(|i| (i % 251) as u8).collect();
+        let wires = fragment(0, 1, 0, 640, 360, true, &data);
+        let pkts: Vec<VideoPacket> =
+            wires.iter().map(|w| VideoPacket::decode(w).unwrap()).collect();
+        let parity_first: Vec<&VideoPacket> = pkts.iter().filter(|p| p.fec_parity).collect();
+        let mut r = Reassembler::new();
+        for p in &parity_first {
+            assert!(r.push((*p).clone()).is_none());
+        }
+        let mut done = None;
+        for p in pkts.iter().filter(|p| !p.fec_parity) {
+            if let Some(c) = r.push(p.clone()) {
+                done = Some(c);
+            }
+        }
+        assert_eq!(done.expect("frame completes after resize").data, data);
     }
 
     #[test]

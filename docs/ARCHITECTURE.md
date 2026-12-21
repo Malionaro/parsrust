@@ -31,6 +31,21 @@ bleibt möglich, ist für v1 aber unnötige Komplexität.
 - Display (Main): `FrameReady` → neuestes Frame holen → Redraw. Sidebar-Klicks
   werden lokal konsumiert (Todo togglen) und nie als Remote-Maus gesendet.
 
+## Encoder-Backends (`src/codec.rs`)
+
+`VideoEncoder` dispatcht auf zwei Backends (Host `--encoder`, Default `auto`):
+- **openh264 (Software)**: ScreenContent-Preset, RGBA→YUV420 intern,
+  IDR-Periode = 2 s, Bitratewechsel = Rebuild (nächstes Frame IDR).
+- **NVENC (Windows/x86_64, `rusty_nvenc =0.7.0` gepinnt)**: CPU-NV12-Upload
+  (eigene BT.601-Konvertierung), Preset P3 + UltraLowLatency, CBR mit
+  VBV = 1 Frame (keine Größenspitzen), `INFINITE_GOP` + explizite IDR-Forces
+  (SPS/PPS im IDR — der Client braucht sie fürs Keyframe-Gate), `output_delay=0`
+  (Paket im selben `encode()`-Call), Bitrate per `reconfigure` ohne Rebuild/IDR.
+  Init-Fehler → Fallback Software (auto) bzw. harter Fehler (explizit `nvenc`).
+  Hardware-Test ist `#[ignore]` (GTX 1660 im Repo-PC, `scripts/test-nvenc.ps1`).
+  Solo-Loopback bei 15 % Verlust ist mit 35-KB-NVENC-Frames härter als mit
+  Software-Frames (FEC-Gruppen) — Akzeptanzpfad für Verlust bleibt Software.
+
 ## Capture-Backends (`src/capture.rs`)
 
 - **scrap (Default `auto`, Windows)**: persistente DXGI-Duplication.

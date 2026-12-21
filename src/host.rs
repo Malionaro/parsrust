@@ -33,11 +33,58 @@ pub struct HostConfig {
     pub capture: String,
     /// Announce via mDNS (_parsrust._tcp, no secrets in TXT).
     pub discovery: bool,
+    /// Seconds the PIN stays locked after 5 wrong attempts (0 = rotate immediately).
+    pub pin_lockout_secs: u32,
+    /// Encoder backend: "auto" | "nvenc" | "openh264".
+    pub encoder: String,
 }
 
 struct PinState {
     pin: String,
     wrong_attempts: u32,
+    locked_until: Option<Instant>,
+}
+
+pub enum PinGate {
+    Accepted,
+    Wrong,
+    Locked(u64), // remaining seconds
+}
+
+impl PinState {
+    /// One PIN attempt. After 5 wrong attempts the PIN locks for `lockout`
+    /// (0 = legacy immediate rotation) instead of rotating silently: during
+    /// the lock even the correct PIN is refused, time-based (not attempt
+    /// based), which throttles online guessing far better than rotation.
+    /// After expiry a fresh PIN is generated (printed on the host console).
+    fn check(&mut self, attempt: &str, now: Instant, lockout: Duration) -> PinGate {
+        if let Some(until) = self.locked_until {
+            if now < until {
+                return PinGate::Locked(until.duration_since(now).as_secs().max(1));
+            }
+            self.locked_until = None;
+            self.pin = generate_pin_value();
+            self.wrong_attempts = 0;
+            eprintln!("PIN-Sperre abgelaufen, neue PIN: {}", self.pin);
+            return PinGate::Wrong;
+        }
+        if constant_time_eq(attempt, &self.pin) {
+            self.wrong_attempts = 0;
+            return PinGate::Accepted;
+        }
+        self.wrong_attempts += 1;
+        if self.wrong_attempts >= 5 {
+            self.wrong_attempts = 0;
+            if lockout.is_zero() {
+                self.pin = generate_pin_value();
+                eprintln!("5 Fehlversuche: neue PIN: {}", self.pin);
+            } else {
+                self.locked_until = Some(now + lockout);
+                eprintln!("5 Fehlversuche: PIN {}s gesperrt", lockout.as_secs());
+            }
+        }
+        PinGate::Wrong
+    }
 }
 
 /// OS CSPRNG bytes (PIN/session material must never come from a clock+PID
@@ -68,6 +115,7 @@ fn generate_pin(state: &Arc<Mutex<PinState>>) -> String {
     let mut s = state.lock().unwrap();
     s.pin = pin.clone();
     s.wrong_attempts = 0;
+    s.locked_until = None;
     pin
 }
 
@@ -107,7 +155,11 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
     let ip = local_ip();
 
-    let pin_state = Arc::new(Mutex::new(PinState { pin: String::new(), wrong_attempts: 0 }));
+    let pin_state = Arc::new(Mutex::new(PinState {
+        pin: String::new(),
+        wrong_attempts: 0,
+        locked_until: None,
+    }));
     let initial_pin = if cfg.pin.is_empty() {
         generate_pin(&pin_state)
     } else {
@@ -302,29 +354,31 @@ fn handle_session(
     };
     let (pin, udp_port, client_audio) = hello;
 
-    // PIN check (global attempt limit: 5 wrong = new PIN).
-    let pin_ok = {
-        let s = pin_state.lock().unwrap();
-        constant_time_eq(&pin, &s.pin)
+    // PIN gate: 5 wrong attempts lock the PIN for pin_lockout_secs
+    // (time-based throttling, also against correct-PIN guesses during lock).
+    let gate = {
+        let mut s = pin_state.lock().unwrap();
+        s.check(
+            &pin,
+            Instant::now(),
+            Duration::from_secs(cfg.pin_lockout_secs as u64),
+        )
     };
-    if !pin_ok {
-        let mut new_pin_msg = None;
-        {
-            let mut s = pin_state.lock().unwrap();
-            s.wrong_attempts += 1;
-            if s.wrong_attempts >= 5 {
-                s.pin = generate_pin_value();
-                s.wrong_attempts = 0;
-                new_pin_msg = Some(s.pin.clone());
-            }
+    match gate {
+        PinGate::Accepted => {}
+        PinGate::Locked(secs) => {
+            eprintln!("PIN-Pruefung: gesperrt (noch {secs}s), Versuch von {peer} abgelehnt");
+            let _ = write_msg(&mut stream, &ControlMsg::Reject {
+                message: format!("PIN gesperrt (noch {secs}s)"),
+            });
+            anyhow::bail!("PIN gesperrt, Versuch von {peer}");
         }
-        let _ = write_msg(&mut stream, &ControlMsg::Reject {
-            message: "Falsche PIN".into(),
-        });
-        if let Some(p) = new_pin_msg {
-            println!("5 Fehlversuche: neue PIN: {p}");
+        PinGate::Wrong => {
+            let _ = write_msg(&mut stream, &ControlMsg::Reject {
+                message: "Falsche PIN".into(),
+            });
+            anyhow::bail!("falsche PIN von {peer} (kein PIN-Wert geloggt)");
         }
-        anyhow::bail!("falsche PIN von {peer} (kein PIN-Wert geloggt)");
     }
 
     if !approve_operator(peer, cfg.auto_accept) {
@@ -353,6 +407,7 @@ fn handle_session(
     let test_pattern = cfg.test_pattern;
     let max_width = cfg.max_width;
     let capture_backend = cfg.capture.clone();
+    let encoder_pref = cfg.encoder.clone();
 
     // The capture source is created INSIDE the send thread: xcap::Monitor is
     // !Send and must never cross a thread boundary. Dims/start go over channels
@@ -386,7 +441,9 @@ fn handle_session(
             if start_rx.recv().is_err() {
                 return;
             }
-            let mut encoder = match VideoEncoder::new(bitrate, fps) {
+            let mut encoder = match crate::codec::EncoderMode::parse(&encoder_pref)
+                .and_then(|m| VideoEncoder::with_mode_and_dims(m, bitrate, fps, enc_w, enc_h))
+            {
                 Ok(e) => e,
                 Err(e) => {
                     eprintln!("Encoder-Init fehlgeschlagen: {e:#}");
@@ -394,6 +451,7 @@ fn handle_session(
                     return;
                 }
             };
+            println!("Encoder: {}", encoder.backend_name());
             let mut frame_id: u32 = 0;
             let session_start = Instant::now();
             let mut next_tick = Instant::now();
@@ -438,8 +496,10 @@ fn handle_session(
                 let packets = fragment(session_id, frame_id, ts, frame.width, frame.height, is_key, &bytes);
                 let mut failed = false;
                 for (i, p) in packets.iter().enumerate() {
-                    // Burst pacing: at most 64 packets per millisecond.
-                    if i > 0 && i % 64 == 0 {
+                    // Burst pacing: at most 16 packets per millisecond
+                    // (64-packet bursts overflowed receiver buffers with
+                    // large NVENC frames on loopback).
+                    if i > 0 && i % 16 == 0 {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     match udp.send_to(p, udp_target) {
@@ -748,5 +808,50 @@ mod tests {
             );
         }
         assert_eq!(c2.current_bps(), 10_000_000);
+    }
+
+    #[test]
+    fn pin_gate_locks_after_five_wrong_and_rotates_after_expiry() {
+        let t0 = Instant::now();
+        let lockout = D::from_secs(60);
+        let mut s = PinState {
+            pin: "123456".to_string(),
+            wrong_attempts: 0,
+            locked_until: None,
+        };
+        for _ in 0..4 {
+            assert!(matches!(s.check("000000", t0, lockout), PinGate::Wrong));
+        }
+        // 5th wrong: locks now.
+        assert!(matches!(s.check("000000", t0, lockout), PinGate::Wrong));
+        assert!(s.locked_until.is_some());
+        // Correct PIN during lock is still refused (time-based throttle).
+        match s.check("123456", t0 + D::from_secs(10), lockout) {
+            PinGate::Locked(secs) => assert!((45..=60).contains(&secs), "{secs}"),
+            _ => panic!("expected Locked during lockout"),
+        }
+        // After expiry the PIN has rotated: old PIN is just wrong...
+        assert!(matches!(s.check("123456", t0 + D::from_secs(61), lockout), PinGate::Wrong));
+        assert!(s.locked_until.is_none());
+        let rotated = s.pin.clone();
+        assert_ne!(rotated, "123456");
+        assert_eq!(rotated.len(), 6);
+        // ...and the rotated PIN works.
+        assert!(matches!(s.check(&rotated, t0 + D::from_secs(62), lockout), PinGate::Accepted));
+    }
+
+    #[test]
+    fn pin_gate_zero_lockout_rotates_immediately() {
+        let t0 = Instant::now();
+        let mut s = PinState {
+            pin: "123456".to_string(),
+            wrong_attempts: 0,
+            locked_until: None,
+        };
+        for _ in 0..5 {
+            assert!(matches!(s.check("000000", t0, D::from_secs(0)), PinGate::Wrong));
+        }
+        assert!(s.locked_until.is_none());
+        assert_ne!(s.pin, "123456");
     }
 }

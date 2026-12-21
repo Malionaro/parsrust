@@ -268,6 +268,8 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
             audio: false,
             capture: "xcap".into(),
             discovery: false,
+            pin_lockout_secs: 60,
+            encoder: "openh264".into(),
         });
     });
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -317,6 +319,83 @@ fn host_accepted_socket_is_blocking_not_wouldblock() {
         }
     }
     let _ = tcp.write_all(&[]);
+}
+
+// --- Issue #1 minimal package: 5 wrong PINs lock the PIN for a configured
+//     duration (even the correct PIN is refused), then it rotates. Drives the
+//     real run_host with a 2 s lockout over loopback TCP. ---
+#[test]
+fn pin_lockout_blocks_then_rotates() {
+    use parsrust::host::{run_host, HostConfig};
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    std::thread::spawn(move || {
+        let _ = run_host(HostConfig {
+            listen: format!("127.0.0.1:{port}"),
+            pin: "123456".into(),
+            auto_accept: true,
+            fps: 15,
+            bitrate_mbps: 5,
+            test_pattern: true,
+            max_width: 0,
+            seconds: 12,
+            audio: false,
+            capture: "xcap".into(),
+            discovery: false,
+            pin_lockout_secs: 2,
+            encoder: "openh264".into(),
+        });
+    });
+    fn try_pin(port: u16, pin: &str) -> String {
+        // Connect (retry while the host thread starts), send Hello, return
+        // the Reject message or "welcome".
+        let mut stream = None;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(5) {
+            match std::net::TcpStream::connect(format!("127.0.0.1:{port}")) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        let mut stream = stream.expect("host must listen");
+        stream.set_nodelay(true).ok();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        write_msg(
+            &mut stream,
+            &ControlMsg::Hello {
+                pin: pin.to_string(),
+                udp_port,
+                fps: 15,
+                bitrate_mbps: 5,
+                audio: false,
+            },
+        )
+        .unwrap();
+        let mut reader = MsgReader::new(stream);
+        match reader.read_msg() {
+            Some(ControlMsg::Reject { message }) => message,
+            Some(ControlMsg::Welcome { .. }) => "welcome".to_string(),
+            other => format!("unexpected: {other:?}"),
+        }
+    }
+    for _ in 0..5 {
+        assert_eq!(try_pin(port, "000000"), "Falsche PIN");
+    }
+    // 6th attempt with the CORRECT pin: locked.
+    let locked_msg = try_pin(port, "123456");
+    assert!(locked_msg.contains("gesperrt"), "expected lockout, got: {locked_msg}");
+    // After lockout expiry the PIN has rotated: old pin is simply wrong.
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    assert_eq!(try_pin(port, "123456"), "Falsche PIN");
 }
 
 // --- Errors (Advisor re-audit P0): sidebar clamp panicked at widths

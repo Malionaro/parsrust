@@ -30,8 +30,12 @@ $png = Join-Path $logDir "frame.png"
 if (Test-Path $png) { Remove-Item $png }
 
 Write-Host "Starting host (test pattern, 10 Mbit/s Startbitrate)..."
+# Software encoder pinned: this script is the Issue-#6 acceptance path (small
+# frames, FEC groups effective at 15% loss). NVENC frames are ~35 KB at 720p30
+# and overwhelm 10er-FEC-groups at 15% loss; NVENC itself is proven loss-free
+# in scripts/test-nvenc.ps1.
 $hostProc = Start-Process -FilePath $Exe `
-    -ArgumentList @("host","--listen","127.0.0.1:$Port","--pin","123456","--auto-accept","--test-pattern","--fps","15","--seconds","16") `
+    -ArgumentList @("host","--listen","127.0.0.1:$Port","--pin","123456","--auto-accept","--test-pattern","--encoder","openh264","--fps","15","--seconds","16") `
     -RedirectStandardOutput (Join-Path $logDir "host.log") `
     -RedirectStandardError (Join-Path $logDir "host.err.log") `
     -PassThru -NoNewWindow
@@ -50,7 +54,7 @@ $hostLog = Get-Content (Join-Path $logDir "host.log") -Raw
 $hostErr = Get-Content (Join-Path $logDir "host.err.log") -Raw -ErrorAction SilentlyContinue
 
 $frames = -1; $dropped = -1; $simDropped = -1
-if ($clientLog -match "CLIENT_OK frames=(\d+) dropped=(\d+) keyframe_requests=\d+ sim_dropped=(\d+)") {
+if ($clientLog -match "CLIENT_OK frames=(\d+) completed=\d+ decode_errors=\d+ dropped=(\d+) keyframe_requests=\d+ sim_dropped=(\d+)") {
     $frames = [int]$Matches[1]; $dropped = [int]$Matches[2]; $simDropped = [int]$Matches[3]
 }
 $bitrates = @()
