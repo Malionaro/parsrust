@@ -61,8 +61,8 @@ Fenster an und schickt Maus/Tastatur-Eingaben zurück an den Host.
 ## Nicht enthalten (Roadmap)
 
 Hardware-Encoding (NVENC/AMF/QSV), Gamepad (ViGEm),
-Cursor-Form-Sync (DXGI-Frames enthalten keinen Cursor), FEC/adaptive
-Bitrate, Multi-Monitor, mDNS-Discovery, Verschlüsselung. Der Stand ist in
+Cursor-Form-Sync (DXGI-Frames enthalten keinen Cursor),
+Multi-Monitor, mDNS-Discovery, Verschlüsselung. Der Stand ist in
 [`TODO.md`](TODO.md) und als GitHub-Issues nachvollziehbar.
 
 ## Bauen
