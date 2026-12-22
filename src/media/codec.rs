@@ -299,6 +299,23 @@ impl FfmpegEnc {
         self.stderr_tail.lock().unwrap().trim().to_string()
     }
 
+    /// Last non-empty stderr line, single-line + truncated (for error
+    /// messages that end up in Reject reasons shown to the user).
+    fn short_stderr(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap();
+        let line = tail
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        if line.chars().count() > 220 {
+            format!("{}…", line.chars().take(220).collect::<String>())
+        } else {
+            line.to_string()
+        }
+    }
+
     fn probe_init(&mut self) -> Result<()> {
         // Feed one dummy grey frame: several ffmpeg encoders initialize
         // lazily on the first frame, so process-alive alone would miss
@@ -318,7 +335,7 @@ impl FfmpegEnc {
             if let Some(status) = self.child.try_wait()? {
                 anyhow::bail!(
                     "ffmpeg encoder exited during init ({status}): {}",
-                    self.stderr_text()
+                    self.short_stderr()
                 );
             }
             if !self.buffer.lock().unwrap().is_empty() {
@@ -327,7 +344,7 @@ impl FfmpegEnc {
             if Instant::now() >= deadline {
                 anyhow::bail!(
                     "ffmpeg encoder produced no output within 2.5s: {}",
-                    self.stderr_text()
+                    self.short_stderr()
                 );
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -352,7 +369,7 @@ impl FfmpegEnc {
 
     fn encode_frame(&mut self, frame: &RawFrame, force: bool) -> Result<(Vec<u8>, bool)> {
         if self.dead.load(Ordering::SeqCst) {
-            anyhow::bail!("ffmpeg encoder exited: {}", self.stderr_text());
+            anyhow::bail!("ffmpeg encoder exited: {}", self.short_stderr());
         }
         if force && self.started_frames > 0 {
             self.restart()?;
@@ -396,7 +413,7 @@ impl FfmpegEnc {
             }
             last_len = len;
             if self.dead.load(Ordering::SeqCst) && len == 0 {
-                anyhow::bail!("ffmpeg encoder exited: {}", self.stderr_text());
+                anyhow::bail!("ffmpeg encoder exited: {}", self.short_stderr());
             }
             if start.elapsed() > Duration::from_millis(60) {
                 break;

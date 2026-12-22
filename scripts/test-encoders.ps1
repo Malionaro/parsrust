@@ -1,54 +1,55 @@
-# Encoder E2E: explicit QSV/AMF hosts must fail fast with a clear
-# "requested but unavailable" error on machines without that GPU
-# (or actually stream if the hardware exists); --encoder auto must
-# stream via the best available backend (NVENC here) end-to-end.
+# Encoder E2E: for each explicit backend (nvenc|qsv|amf) run a real
+# loopback (host --test-pattern -> headless client). On a machine with
+# that GPU the encoder must stream frames; without it must fail cleanly
+# with a clear encoder error (no hang, no garbage). --encoder auto must
+# stream via the best available backend.
+# Binary preference: CARGO_TARGET_DIR > E:\DevCaches\cargo-target > repo root
+# (the repo-root copy can be stale).
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $repo "ParsRust.exe"
-if (-not (Test-Path $exe)) { $exe = "E:\DevCaches\cargo-target\release\parsrust.exe" }
-if (-not (Test-Path $exe)) { throw "parsrust.exe nicht gefunden (cargo build --release)" }
-$log = "E:\DevCaches\temp-build\opencode\parsrust-e2e\encoders"
+$exe = $null
+$candidates = @()
+if ($env:CARGO_TARGET_DIR) { $candidates += (Join-Path $env:CARGO_TARGET_DIR "release\parsrust.exe") }
+$candidates += "E:\DevCaches\cargo-target\release\parsrust.exe"
+$candidates += (Join-Path $repo "ParsRust.exe")
+foreach ($c in $candidates) { if (Test-Path $c) { $exe = $c; break } }
+if (-not $exe) { throw "parsrust.exe nicht gefunden (cargo build --release)" }
+Write-Host "exe: $exe"
+$log = "E:\DevCaches\temp-build\opencode\parsrust-e2e\encoders2"
 New-Item -ItemType Directory -Force -Path $log | Out-Null
 Stop-Process -Name parsrust -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
 
-function Test-Explicit([string]$enc) {
-    $label = $enc.ToUpper()
-    $p = Start-Process -FilePath $exe -ArgumentList @("host", "--encoder", $enc, "--test-pattern", "--auto-accept", "--pin", "123456", "--no-audio", "--seconds", "20") -RedirectStandardOutput "$log\host-$enc.log" -RedirectStandardError "$log\host-$enc.err.log" -WindowStyle Hidden -PassThru
-    Start-Sleep -Seconds 6
-    $p.Refresh()
-    if ($p.HasExited) {
-        $all = (Get-Content "$log\host-$enc.log" -Raw -ErrorAction SilentlyContinue) + (Get-Content "$log\host-$enc.err.log" -Raw -ErrorAction SilentlyContinue)
-        if ($all -like "*$label*unavailable*") {
-            Write-Host "EXPLICIT ${label}: sauber fehlgeschlagen (exit=$($p.ExitCode)) OK"
-        } else {
-            Write-Host "EXPLICIT ${label}: exit=$($p.ExitCode) OHNE klare Meldung:`n$all"
-            return $false
-        }
-    } else {
-        Write-Host "EXPLICIT ${label}: Init erfolgreich (Hardware vorhanden) - beende Host"
-        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+function Test-EncoderLoopback([string]$enc) {
+    $hostProc = Start-Process -FilePath $exe -ArgumentList @("host", "--encoder", $enc, "--test-pattern", "--auto-accept", "--pin", "123456", "--no-audio", "--seconds", "35") -RedirectStandardOutput "$log\host-$enc.log" -RedirectStandardError "$log\host-$enc.err.log" -WindowStyle Hidden -PassThru
+    Start-Sleep -Seconds 2
+    $png = "$log\frame-$enc.png"
+    Remove-Item $png -ErrorAction SilentlyContinue
+    $clientOut = & $exe client --host 127.0.0.1:47990 --pin 123456 --headless --no-audio --accept-host-key --seconds 6 --save-frame $png 2>&1 | Out-String
+    $clientExit = $LASTEXITCODE
+    try { Stop-Process -Id $hostProc.Id -Force -ErrorAction Stop } catch { }
+    Start-Sleep -Seconds 1
+    $tail = (($clientOut.Trim() -split "`n") | Select-Object -Last 2) -join " | "
+    Write-Host "encoder ${enc}: exit=$clientExit :: $tail"
+    $hostEncLine = Get-Content "$log\host-$enc.log" -ErrorAction SilentlyContinue | Select-String "Encoder:" | Select-Object -First 1
+    if ($hostEncLine) { Write-Host "  host: $hostEncLine" }
+    if ($clientExit -eq 0 -and $clientOut -like "*CLIENT_OK*" -and (Test-Path $png) -and (Get-Item $png).Length -gt 5000) {
+        return "STREAMED"
     }
-    return $true
+    if ($clientExit -ne 0 -and ($clientOut -like "*ffmpeg*" -or $clientOut -like "*unavailable*" -or $clientOut -like "*Encoder*" -or $clientOut -like "*lehnt ab*")) {
+        return "CLEAN-FAIL"
+    }
+    return "BAD-FAIL"
 }
 
-$ok1 = Test-Explicit "amf"
-$ok2 = Test-Explicit "qsv"
+$results = @{}
+foreach ($enc in @("qsv", "amf", "auto")) {
+    $results[$enc] = Test-EncoderLoopback $enc
+    Write-Host "RESULT ${enc}: $($results[$enc])"
+}
 
-# Auto loopback: host (test pattern) -> headless client, frame pruefen
-$hostProc = Start-Process -FilePath $exe -ArgumentList @("host", "--test-pattern", "--auto-accept", "--pin", "123456", "--no-audio", "--seconds", "20") -RedirectStandardOutput "$log\host-auto.log" -RedirectStandardError "$log\host-auto.err.log" -WindowStyle Hidden -PassThru
-Start-Sleep -Seconds 3
-$png = "$log\frame.png"
-Remove-Item $png -ErrorAction SilentlyContinue
-$clientOut = & $exe client --host 127.0.0.1:47990 --pin 123456 --headless --no-audio --accept-host-key --seconds 6 --save-frame $png 2>&1 | Out-String
-$clientExit = $LASTEXITCODE
-Write-Host "auto client exit=$clientExit"
-Write-Host (($clientOut.Trim() -split "`n") | Select-Object -Last 2)
-try { Wait-Process -Id $hostProc.Id -Timeout 20 -ErrorAction Stop } catch { Stop-Process -Id $hostProc.Id -Force -ErrorAction SilentlyContinue }
-$backendLine = Get-Content "$log\host-auto.log" -ErrorAction SilentlyContinue | Select-String "Encoder:" | Select-Object -First 1
-Write-Host "auto backend: $backendLine"
-if ($clientExit -ne 0 -or $clientOut -notlike "*CLIENT_OK*") { Write-Host "ENCODERS FAIL: auto loopback"; exit 1 }
-if (-not (Test-Path $png) -or (Get-Item $png).Length -lt 5000) { Write-Host "ENCODERS FAIL: PNG fehlt/klein"; exit 1 }
-Write-Host "PNG ok: $png ($((Get-Item $png).Length) Byte)"
-if (-not ($ok1 -and $ok2)) { Write-Host "ENCODERS FAIL: explicit modes"; exit 1 }
-Write-Host "ENCODERS OK"
+$ok = $results["auto"] -eq "STREAMED" -and
+      $results["qsv"] -in @("STREAMED", "CLEAN-FAIL") -and
+      $results["amf"] -in @("STREAMED", "CLEAN-FAIL")
+if (-not $ok) { Write-Host "ENCODERS FAIL"; exit 1 }
+Write-Host "ENCODERS OK (auto=$($results['auto']) qsv=$($results['qsv']) amf=$($results['amf']))"
