@@ -213,17 +213,6 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
 
-                        <InfoBar x:Name="ApprovalBar" IsOpen="False" IsClosable="False" Severity="Warning"
-                                 Title="Verbindungsanfrage">
-                            <InfoBar.Content>
-                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,12">
-                                    <Button Content="Annehmen" Style="{StaticResource AccentButtonStyle}"
-                                            Click="BtnApproveHost_Click" />
-                                    <Button Content="Ablehnen" Click="BtnDenyHost_Click" />
-                                </StackPanel>
-                            </InfoBar.Content>
-                        </InfoBar>
-
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="14">
                                 <TextBlock Text="Host-Status" Style="{StaticResource SectionTitleStyle}" />
@@ -326,5 +315,17 @@
                        VerticalAlignment="Bottom" Foreground="White"
                        Style="{StaticResource CaptionTextBlockStyle}" />
         </Grid>
+
+        <!-- Freigabe-Prompt als Overlay: sichtbar auf jeder Seite, auch im Viewer -->
+        <InfoBar x:Name="ApprovalBar" IsOpen="False" IsClosable="False" Severity="Warning"
+                 Title="Verbindungsanfrage" Margin="24,8,24,0" VerticalAlignment="Top">
+            <InfoBar.Content>
+                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,12">
+                    <Button Content="Annehmen" Style="{StaticResource AccentButtonStyle}"
+                            Click="BtnApproveHost_Click" />
+                    <Button Content="Ablehnen" Click="BtnDenyHost_Click" />
+                </StackPanel>
+            </InfoBar.Content>
+        </InfoBar>
     </Grid>
 </Page>
