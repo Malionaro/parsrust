@@ -6,14 +6,23 @@ use openh264::decoder::Decoder;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode, UsageType};
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 use openh264::OpenH264API;
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// Encoder backend selection (`--encoder`). `Auto` tries NVENC on
-/// Windows/x86_64 and falls back to openh264 software with a log line.
+/// Encoder backend selection (`--encoder`). `Auto` tries hardware
+/// encoders in order (NVENC on Windows/x86_64, then QSV, then AMF via a
+/// local ffmpeg binary) and falls back to openh264 software with a log
+/// line. Explicit modes fail at init when their backend is unavailable.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum EncoderMode {
     #[default]
     Auto,
     Nvenc,
+    Qsv,
+    Amf,
     Software,
 }
 
@@ -22,8 +31,30 @@ impl EncoderMode {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "nvenc" => Ok(Self::Nvenc),
+            "qsv" => Ok(Self::Qsv),
+            "amf" => Ok(Self::Amf),
             "openh264" | "software" => Ok(Self::Software),
-            _ => anyhow::bail!("unknown --encoder '{s}' (auto|nvenc|openh264)"),
+            _ => anyhow::bail!("unknown --encoder '{s}' (auto|nvenc|qsv|amf|openh264)"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Nvenc => "NVENC",
+            Self::Qsv => "QSV",
+            Self::Amf => "AMF",
+            Self::Software => "openh264",
+        }
+    }
+
+    /// (ffmpeg encoder name, backend display label) for FFmpeg-backed
+    /// hardware encoders.
+    pub fn ffmpeg_spec(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Qsv => ("h264_qsv", "QSV via FFmpeg (GPU)"),
+            Self::Amf => ("h264_amf", "AMF via FFmpeg (GPU)"),
+            _ => ("", ""),
         }
     }
 }
@@ -32,6 +63,9 @@ enum Backend {
     Software { enc: Encoder, yuv: Option<YUVBuffer> },
     #[cfg(all(windows, target_arch = "x86_64"))]
     Nvenc { enc: rusty_nvenc::Encoder, nv12: Vec<u8> },
+    /// Hardware encode via a local ffmpeg subprocess (h264_qsv / h264_amf).
+    /// Works on any platform that has ffmpeg + the matching GPU/driver.
+    Ffmpeg { enc: FfmpegEnc },
 }
 
 pub struct VideoEncoder {
@@ -123,6 +157,303 @@ fn build_nvenc(w: u32, h: u32, bitrate_bps: u32, fps: u32) -> Result<rusty_nvenc
     rusty_nvenc::Encoder::new(&cfg).context("NVENC session init")
 }
 
+/// Hardware encoder driven through a local ffmpeg subprocess
+/// (`h264_qsv` / `h264_amf`). NV12 frames go to ffmpeg's stdin; Annex-B
+/// packets are drained from its stdout by a reader thread. Encoder
+/// startup is probed eagerly (a missing GPU/driver makes ffmpeg exit
+/// immediately, which we detect within ~1.5 s and report as init error
+/// so Auto mode can fall back). A forced keyframe restarts the process
+/// (first packet after restart is an IDR with SPS/PPS).
+struct FfmpegEnc {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    buffer: Arc<Mutex<Vec<u8>>>,
+    dead: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<String>>,
+    ffmpeg: String,
+    encoder_name: &'static str,
+    label: &'static str,
+    w: u32,
+    h: u32,
+    bps: u32,
+    fps: u32,
+    nv12: Vec<u8>,
+    started_frames: u64,
+}
+
+impl FfmpegEnc {
+    fn spawn(
+        ffmpeg: &str,
+        encoder_name: &'static str,
+        label: &'static str,
+        w: u32,
+        h: u32,
+        bps: u32,
+        fps: u32,
+    ) -> Result<Self> {
+        let args: Vec<String> = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-y".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "nv12".to_string(),
+            "-s".to_string(),
+            format!("{w}x{h}"),
+            "-r".to_string(),
+            fps.max(1).to_string(),
+            "-i".to_string(),
+            "pipe:0".to_string(),
+            "-an".to_string(),
+            "-c:v".to_string(),
+            encoder_name.to_string(),
+            "-b:v".to_string(),
+            bps.max(100_000).to_string(),
+            "-maxrate".to_string(),
+            bps.max(100_000).to_string(),
+            "-bufsize".to_string(),
+            bps.max(100_000).to_string(),
+            "-g".to_string(),
+            (fps.max(1) * 2).to_string(),
+            "-keyint_min".to_string(),
+            (fps.max(1) * 2).to_string(),
+            "-bf".to_string(),
+            "0".to_string(),
+            "-f".to_string(),
+            "h264".to_string(),
+            "pipe:1".to_string(),
+        ];
+        let mut child = Command::new(ffmpeg)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("ffmpeg spawn ({encoder_name})"))?;
+        let stdin = child.stdin.take().context("ffmpeg stdin fehlt")?;
+        let mut stdout = child.stdout.take().context("ffmpeg stdout fehlt")?;
+        let mut stderr = child.stderr.take().context("ffmpeg stderr fehlt")?;
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let dead = Arc::new(AtomicBool::new(false));
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        {
+            let buffer = buffer.clone();
+            let dead = dead.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 16384];
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buffer.lock().unwrap().extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+                dead.store(true, Ordering::SeqCst);
+            });
+        }
+        {
+            let tail = stderr_tail.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut t = tail.lock().unwrap();
+                            t.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                            if t.len() > 4096 {
+                                let cut = t.len() - 4096;
+                                t.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut enc = Self {
+            child,
+            stdin: Some(stdin),
+            buffer,
+            dead,
+            stderr_tail,
+            ffmpeg: ffmpeg.to_string(),
+            encoder_name,
+            label,
+            w,
+            h,
+            bps: bps.max(100_000),
+            fps: fps.max(1),
+            nv12: Vec::new(),
+            started_frames: 0,
+        };
+        enc.probe_init()?;
+        Ok(enc)
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr_tail.lock().unwrap().trim().to_string()
+    }
+
+    fn probe_init(&mut self) -> Result<()> {
+        // Feed one dummy grey frame: several ffmpeg encoders initialize
+        // lazily on the first frame, so process-alive alone would miss
+        // init failures (no GPU/driver) until mid-session. The dummy
+        // frame's packet (SPS/PPS + IDR) stays buffered and is returned
+        // as the first encode() result (one black frame at session start).
+        let black = vec![128u8; (self.w * self.h * 3 / 2) as usize];
+        {
+            let stdin = self.stdin.as_mut().context("ffmpeg stdin fehlt")?;
+            stdin
+                .write_all(&black)
+                .context("ffmpeg probe frame write failed (encoder exited?)")?;
+            stdin.flush().ok();
+        }
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                anyhow::bail!(
+                    "ffmpeg encoder exited during init ({status}): {}",
+                    self.stderr_text()
+                );
+            }
+            if !self.buffer.lock().unwrap().is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "ffmpeg encoder produced no output within 2.5s: {}",
+                    self.stderr_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        let fresh = Self::spawn(
+            &self.ffmpeg.clone(),
+            self.encoder_name,
+            self.label,
+            self.w,
+            self.h,
+            self.bps,
+            self.fps,
+        )?;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        *self = fresh;
+        Ok(())
+    }
+
+    fn encode_frame(&mut self, frame: &RawFrame, force: bool) -> Result<(Vec<u8>, bool)> {
+        if self.dead.load(Ordering::SeqCst) {
+            anyhow::bail!("ffmpeg encoder exited: {}", self.stderr_text());
+        }
+        if force && self.started_frames > 0 {
+            self.restart()?;
+        }
+        // First call after (re)spawn: return the buffered probe packet
+        // (grey IDR from probe_init) instead of encoding this frame.
+        if self.started_frames == 0 {
+            let mut buf = self.buffer.lock().unwrap();
+            if !buf.is_empty() {
+                let bytes = std::mem::take(&mut *buf);
+                self.started_frames += 1;
+                let key = nal_is_idr(&bytes);
+                return Ok((bytes, key));
+            }
+        }
+        if frame.width % 2 != 0 || frame.height % 2 != 0 {
+            anyhow::bail!("FFmpeg encoder needs even dimensions, got {}x{}", frame.width, frame.height);
+        }
+        rgba_to_nv12(frame, &mut self.nv12);
+        {
+            let stdin = self.stdin.as_mut().context("ffmpeg stdin gone")?;
+            stdin
+                .write_all(&self.nv12)
+                .context("ffmpeg stdin write (encoder exited?)")?;
+            stdin.flush().ok();
+        }
+        // Drain until the output is quiet for a few ms (zero-delay hw
+        // encoders emit one access unit per input frame promptly).
+        let start = Instant::now();
+        let mut last_len = 0usize;
+        let mut stable = 0u32;
+        loop {
+            let len = self.buffer.lock().unwrap().len();
+            if len > 0 && len == last_len {
+                stable += 1;
+                if stable >= 3 {
+                    break;
+                }
+            } else {
+                stable = 0;
+            }
+            last_len = len;
+            if self.dead.load(Ordering::SeqCst) && len == 0 {
+                anyhow::bail!("ffmpeg encoder exited: {}", self.stderr_text());
+            }
+            if start.elapsed() > Duration::from_millis(60) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let bytes = std::mem::take(&mut *self.buffer.lock().unwrap());
+        self.started_frames += 1;
+        let key = nal_is_idr(&bytes);
+        Ok((bytes, key))
+    }
+}
+
+fn find_ffmpeg() -> Option<String> {
+    if let Ok(p) = std::env::var("FFMPEG_PATH") {
+        if !p.trim().is_empty() {
+            return Some(p);
+        }
+    }
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .filter(|s| s.success())
+        .map(|_| "ffmpeg".to_string())
+}
+
+fn ffmpeg_has_encoder(path: &str, name: &str) -> bool {
+    let Ok(out) = Command::new(path)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .any(|l| l.split_whitespace().any(|tok| tok == name))
+}
+
+fn build_ffmpeg(
+    w: u32,
+    h: u32,
+    bps: u32,
+    fps: u32,
+    encoder_name: &'static str,
+    label: &'static str,
+) -> Result<FfmpegEnc> {
+    let ffmpeg = find_ffmpeg()
+        .ok_or_else(|| anyhow::anyhow!("ffmpeg nicht gefunden (PATH oder FFMPEG_PATH)"))?;
+    if !ffmpeg_has_encoder(&ffmpeg, encoder_name) {
+        anyhow::bail!("ffmpeg hat Encoder {encoder_name} nicht eingebaut");
+    }
+    FfmpegEnc::spawn(&ffmpeg, encoder_name, label, w, h, bps, fps)
+}
+
 impl VideoEncoder {
     /// Software encoder (deterministic; used by tests/selftest).
     pub fn new(bitrate_bps: u32, fps: u32) -> Result<Self> {
@@ -159,6 +490,7 @@ impl VideoEncoder {
         match &self.backend {
             #[cfg(all(windows, target_arch = "x86_64"))]
             Some(Backend::Nvenc { .. }) => "NVENC (H.264, GPU)",
+            Some(Backend::Ffmpeg { enc }) => enc.label,
             Some(Backend::Software { .. }) => "openh264 (Software)",
             None => "nicht initialisiert",
         }
@@ -166,8 +498,9 @@ impl VideoEncoder {
 
     fn init_backend(&mut self, w: u32, h: u32) -> Result<()> {
         self.dims = (w, h);
+        // 1) NVENC (explicit or Auto first choice, Windows/x86_64 only).
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.mode != EncoderMode::Software {
+        if self.mode == EncoderMode::Nvenc || self.mode == EncoderMode::Auto {
             match build_nvenc(w, h, self.bitrate_bps, self.fps) {
                 Ok(enc) => {
                     self.backend = Some(Backend::Nvenc { enc, nv12: Vec::new() });
@@ -178,7 +511,7 @@ impl VideoEncoder {
                     if self.mode == EncoderMode::Nvenc {
                         return Err(e).context("NVENC requested but unavailable");
                     }
-                    eprintln!("NVENC nicht verfuegbar ({e:#}), Fallback: openh264 (Software)");
+                    eprintln!("NVENC nicht verfuegbar ({e:#}), weiter mit QSV/AMF/Software-Fallback");
                 }
             }
         }
@@ -186,6 +519,32 @@ impl VideoEncoder {
         if self.mode == EncoderMode::Nvenc {
             anyhow::bail!("NVENC requested but this build/platform has no NVENC support");
         }
+        // 2) QSV / AMF via local ffmpeg (explicit mode or Auto chain).
+        let candidates: &[EncoderMode] = match self.mode {
+            EncoderMode::Qsv => &[EncoderMode::Qsv],
+            EncoderMode::Amf => &[EncoderMode::Amf],
+            EncoderMode::Auto => &[EncoderMode::Qsv, EncoderMode::Amf],
+            _ => &[],
+        };
+        for cand in candidates {
+            let (name, label) = cand.ffmpeg_spec();
+            match build_ffmpeg(w, h, self.bitrate_bps, self.fps, name, label) {
+                Ok(enc) => {
+                    self.backend = Some(Backend::Ffmpeg { enc });
+                    self.pending_force = true;
+                    return Ok(());
+                }
+                Err(e) => {
+                    if self.mode == *cand {
+                        return Err(e).with_context(|| {
+                            format!("{} requested but unavailable (ffmpeg/GPU fehlt?)", cand.label())
+                        });
+                    }
+                    eprintln!("{} nicht verfuegbar ({e:#}), weiter Fallback", cand.label());
+                }
+            }
+        }
+        // 3) Software fallback (openh264).
         self.backend = Some(Backend::Software {
             enc: build_encoder(self.bitrate_bps, self.fps)?,
             yuv: None,
@@ -245,6 +604,7 @@ impl VideoEncoder {
                     None => Ok((Vec::new(), false)),
                 }
             }
+            Backend::Ffmpeg { enc } => enc.encode_frame(frame, force),
         };
         if let Ok((bytes, _)) = &result {
             if !bytes.is_empty() {
@@ -512,6 +872,50 @@ mod tests {
         assert!(dec.decode(&b1).is_some());
         let out = dec.decode(&b2).expect("decode after bitrate change");
         assert_eq!((out.width, out.height), (128, 96));
+    }
+
+    #[test]
+    fn encoder_mode_parses_qsv_amf() {
+        assert_eq!(EncoderMode::parse("qsv").unwrap(), EncoderMode::Qsv);
+        assert_eq!(EncoderMode::parse("AMF").unwrap(), EncoderMode::Amf);
+        assert_eq!(EncoderMode::parse("auto").unwrap(), EncoderMode::Auto);
+        assert_eq!(EncoderMode::parse("nvenc").unwrap(), EncoderMode::Nvenc);
+        assert!(EncoderMode::parse("xyz").is_err());
+    }
+
+    /// QSV/AMF via FFmpeg: on machines with matching GPU + ffmpeg this
+    /// must init, encode an IDR and decode; everywhere else explicit
+    /// init must fail cleanly with the mode label in the error (Auto
+    /// then falls back — covered by the host loopback tests).
+    #[test]
+    fn ffmpeg_hw_modes_adaptive() {
+        for mode in [EncoderMode::Qsv, EncoderMode::Amf] {
+            match VideoEncoder::with_mode_and_dims(mode, 2_000_000, 30, 128, 96) {
+                Ok(mut enc) => {
+                    assert!(
+                        enc.backend_name().contains("FFmpeg"),
+                        "{} -> {}",
+                        mode.label(),
+                        enc.backend_name()
+                    );
+                    let mut src = TestPatternSource::new(128, 96);
+                    let frame = src.next_frame(false).unwrap().unwrap();
+                    let (bytes, is_key) = enc.encode(&frame).unwrap();
+                    assert!(!bytes.is_empty());
+                    assert!(is_key, "first frame must be a keyframe");
+                    let mut dec = VideoDecoder::new().unwrap();
+                    assert!(dec.decode(&bytes).is_some(), "decode {} frame", mode.label());
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    assert!(
+                        msg.contains(mode.label()),
+                        "mode {} error lacks label: {msg}",
+                        mode.label()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
