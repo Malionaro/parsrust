@@ -139,15 +139,57 @@ impl ScreenSource {
 
 impl ScreenSource {
     pub fn new(max_width: u32) -> Result<Self> {
+        Self::with_monitor(max_width, None)
+    }
+
+    /// `index` selects the monitor by enumeration order (see
+    /// `list_monitors`); `None` picks the primary monitor.
+    pub fn with_monitor(max_width: u32, index: Option<usize>) -> Result<Self> {
         let monitors = xcap::Monitor::all().context("xcap: no monitors found")?;
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.is_primary().unwrap_or(false))
-            .context("xcap: no primary monitor")?;
+        let count = monitors.len();
+        let monitor = match index {
+            Some(i) => monitors
+                .into_iter()
+                .nth(i)
+                .with_context(|| format!("xcap: Monitor-Index {i} ausserhalb ({count} Monitore)"))?,
+            None => monitors
+                .into_iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .context("xcap: no primary monitor")?,
+        };
         let real_width = monitor.width().unwrap_or(1920);
         let real_height = monitor.height().unwrap_or(1080);
         let (w, h) = encode_dims(real_width, real_height, max_width);
         Ok(Self { monitor, max_width, width: w, height: h, real_width, real_height })
+    }
+}
+
+/// One enumerated display (for `monitors-json` / UI selection).
+#[derive(Debug, Clone)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// List monitors in xcap enumeration order (the same order
+/// `ScreenSource::with_monitor` indexes into).
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    match xcap::Monitor::all() {
+        Ok(monitors) => monitors
+            .into_iter()
+            .enumerate()
+            .map(|(index, m)| MonitorInfo {
+                index,
+                name: m.name().unwrap_or_default(),
+                width: m.width().unwrap_or(0),
+                height: m.height().unwrap_or(0),
+                primary: m.is_primary().unwrap_or(false),
+            })
+            .collect(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -186,12 +228,31 @@ pub struct ScrapScreenSource {
     real_height: u32,
     last_frame: Option<RawFrame>,
     errors: u64,
+    monitor_index: Option<usize>,
+}
+
+#[cfg(windows)]
+fn pick_scrap_display(index: Option<usize>) -> Result<scrap::Display> {
+    match index {
+        Some(i) => {
+            let all = scrap::Display::all().context("scrap: displays auflisten fehlgeschlagen")?;
+            let count = all.len();
+            all.into_iter()
+                .nth(i)
+                .with_context(|| format!("scrap: Monitor-Index {i} ausserhalb ({count} Displays)"))
+        }
+        None => scrap::Display::primary().context("scrap: no primary display"),
+    }
 }
 
 #[cfg(windows)]
 impl ScrapScreenSource {
     pub fn new(max_width: u32) -> Result<Self> {
-        let display = scrap::Display::primary().context("scrap: no primary display")?;
+        Self::with_monitor(max_width, None)
+    }
+
+    pub fn with_monitor(max_width: u32, monitor_index: Option<usize>) -> Result<Self> {
+        let display = pick_scrap_display(monitor_index)?;
         let capturer = scrap::Capturer::new(display).context("scrap: capturer init")?;
         let real_width = capturer.width() as u32;
         let real_height = capturer.height() as u32;
@@ -204,6 +265,7 @@ impl ScrapScreenSource {
             real_height,
             last_frame: None,
             errors: 0,
+            monitor_index,
         })
     }
 
@@ -216,7 +278,8 @@ impl ScrapScreenSource {
     }
 
     fn recreate(&mut self) -> Result<()> {
-        let display = scrap::Display::primary().context("scrap: no primary display on recreate")?;
+        let display = pick_scrap_display(self.monitor_index)
+            .context("scrap: no display on recreate")?;
         self.capturer = scrap::Capturer::new(display).context("scrap: capturer recreate")?;
         self.real_width = self.capturer.width() as u32;
         self.real_height = self.capturer.height() as u32;

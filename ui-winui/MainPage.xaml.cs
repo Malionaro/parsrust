@@ -142,7 +142,50 @@ public sealed partial class MainPage : Page
 
     private async void MainPage_Loaded(object sender, RoutedEventArgs e)
     {
+        await LoadMonitorsAsync();
         await RefreshHostsAsync();
+    }
+
+    private async Task LoadMonitorsAsync()
+    {
+        try
+        {
+            var monitors = await BackendSession.ListMonitorsAsync();
+            if (monitors.Count == 0) return;
+            CmbMonitor.Items.Clear();
+            MonitorInfo? primary = null;
+            foreach (var m in monitors)
+            {
+                var item = new ComboBoxItem
+                {
+                    Content = $"Monitor {m.Index + 1}: {m.Name} ({m.Width}×{m.Height})" +
+                              (m.Primary ? " • primär" : ""),
+                    Tag = m.Index.ToString(),
+                };
+                CmbMonitor.Items.Add(item);
+                if (m.Primary) primary = m;
+            }
+            if (primary != null)
+            {
+                for (var i = 0; i < CmbMonitor.Items.Count; i++)
+                {
+                    if (CmbMonitor.Items[i] is ComboBoxItem ci &&
+                        ci.Tag as string == primary.Index.ToString())
+                    {
+                        CmbMonitor.SelectedIndex = i;
+                        break;
+                    }
+                }
+            }
+            else if (CmbMonitor.Items.Count > 0)
+            {
+                CmbMonitor.SelectedIndex = 0;
+            }
+        }
+        catch
+        {
+            // Backend not (yet) available — keep the default entry.
+        }
     }
 
     private async Task RefreshHostsAsync()
@@ -239,6 +282,12 @@ public sealed partial class MainPage : Page
             if (!ToggleAudio.IsOn) psi.ArgumentList.Add("--no-audio");
             if (!ToggleProtoV2.IsOn) psi.ArgumentList.Add("--no-proto-v2");
             if (ToggleAutoAccept.IsOn) psi.ArgumentList.Add("--auto-accept");
+            if (CmbMonitor.SelectedItem is ComboBoxItem sel &&
+                sel.Tag is string tag && int.TryParse(tag, out var monitorIndex))
+            {
+                psi.ArgumentList.Add("--monitor-index");
+                psi.ArgumentList.Add(monitorIndex.ToString());
+            }
             var (relaySrv, relayCode) = GetActiveRelay();
             if (relaySrv != null && relayCode != null)
             {

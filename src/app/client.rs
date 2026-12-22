@@ -324,6 +324,17 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
     }
     println!("Verbunden: {remote_w}x{remote_h} (session 0x{session_id:08x})");
 
+    // Direct-mode UDP hole punch: one outbound datagram from our session
+    // UDP socket to the host's listen endpoint creates the NAT mapping
+    // (endpoint-dependent filtering) that the host's video stream needs
+    // to reach us behind NAT/VPN. The host session socket binds that
+    // same port, so its source endpoint matches the punched destination.
+    // Relay mode already punches in the receive thread.
+    if relay_cfg.is_none() {
+        let punch_dest = SocketAddr::new(addr.ip(), addr.port());
+        let _ = udp.send_to(b"PARSRUST_PUNCH", punch_dest);
+    }
+
     let stats = Arc::new(ClientStats::default());
     let latest: Arc<Mutex<Option<crate::capture::RawFrame>>> = Arc::new(Mutex::new(None));
     let frame_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));

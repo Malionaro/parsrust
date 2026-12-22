@@ -27,6 +27,8 @@ pub struct HostConfig {
     pub bitrate_mbps: u32,
     pub test_pattern: bool,
     pub max_width: u32,
+    /// Capture monitor index (`monitors-json` enumeration); None = primary.
+    pub monitor_index: Option<usize>,
     pub seconds: u64,
     /// Stream audio (Opus) when the client also wants it.
     pub audio: bool,
@@ -150,12 +152,21 @@ fn local_ip() -> String {
 }
 
 pub fn bind_udp() -> Result<UdpSocket> {
+    bind_udp_port(0)
+}
+
+/// Like `bind_udp`, but on a specific local port. The host binds its
+/// session UDP socket to the TCP listen port so a client's UDP hole
+/// punch (sent to that exact endpoint) creates the NAT mapping the
+/// returning video stream needs.
+pub fn bind_udp_port(port: u16) -> Result<UdpSocket> {
     // Best-effort large buffers: IDR bursts are hundreds of packets.
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
         .context("udp socket create")?;
     let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    sock.bind(&SocketAddr::from(([0u8, 0, 0, 0], 0)).into()).context("udp bind")?;
+    sock.bind(&SocketAddr::from(([0u8, 0, 0, 0], port)).into())
+        .with_context(|| format!("udp bind :{port}"))?;
     Ok(sock.into())
 }
 
@@ -483,14 +494,15 @@ fn make_source(
     test_pattern: bool,
     max_width: u32,
     capture: &str,
+    monitor_index: Option<usize>,
 ) -> Result<(Source, u32, u32, u32, u32)> {
     if test_pattern {
         let s = TestPatternSource::new(1280, 720);
         let (w, h) = (even(s.width()), even(s.height()));
         return Ok((Source::Test(s), w, h, w, h));
     }
-    fn screen_source(max_width: u32) -> Result<(Source, u32, u32, u32, u32)> {
-        let s = ScreenSource::new(max_width)?;
+    fn screen_source(max_width: u32, monitor_index: Option<usize>) -> Result<(Source, u32, u32, u32, u32)> {
+        let s = ScreenSource::with_monitor(max_width, monitor_index)?;
         let (w, h) = (even(s.width()), even(s.height()));
         let (iw, ih) = (s.real_width(), s.real_height());
         Ok((Source::Screen(s), w, h, iw, ih))
@@ -498,7 +510,7 @@ fn make_source(
     #[cfg(windows)]
     {
         if capture != "xcap" {
-            match ScrapScreenSource::new(max_width) {
+            match ScrapScreenSource::with_monitor(max_width, monitor_index) {
                 Ok(s) => {
                     let (w, h) = (even(s.width()), even(s.height()));
                     let (iw, ih) = (s.real_width(), s.real_height());
@@ -517,7 +529,7 @@ fn make_source(
     if capture == "scrap" {
         anyhow::bail!("scrap capture is Windows-only in v1 (use --capture xcap)");
     }
-    screen_source(max_width)
+    screen_source(max_width, monitor_index)
 }
 
 fn approve_operator(peer: SocketAddr, auto_accept: bool) -> bool {
@@ -650,7 +662,23 @@ fn handle_session(
     let target_fps = Arc::new(AtomicU64::new(cfg.fps.max(1) as u64));
     let bytes_sent = Arc::new(AtomicU64::new(0));
 
-    let udp = bind_udp()?;
+    // Bind the session UDP socket to the listen port (hole-punch endpoint
+    // for clients behind NAT/VPN); fall back to an ephemeral port.
+    let listen_udp_port = cfg
+        .listen
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    let udp = match bind_udp_port(listen_udp_port) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "Host: UDP-Bind auf Listen-Port {listen_udp_port} fehlgeschlagen ({e:#}), Fallback: ephemerer Port (NAT-Hole-Punch ggf. eingeschraenkt)"
+            );
+            bind_udp()?
+        }
+    };
     let relay_udp: Option<(SocketAddr, u32)> = match (cfg.relay.as_deref(), cfg.relay_code.as_deref()) {
         (Some(r), Some(c)) if !r.trim().is_empty() && !c.trim().is_empty() => {
             use std::net::ToSocketAddrs as _;
@@ -678,6 +706,7 @@ fn handle_session(
     let relay_code_num = relay_udp.map(|(_, c)| c);
     let test_pattern = cfg.test_pattern;
     let max_width = cfg.max_width;
+    let monitor_index = cfg.monitor_index;
     let capture_backend = cfg.capture.clone();
     let encoder_pref = cfg.encoder.clone();
 
@@ -714,7 +743,7 @@ fn handle_session(
         let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
         let fps = cfg.fps.max(1);
         std::thread::spawn(move || {
-            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width, &capture_backend) {
+            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width, &capture_backend, monitor_index) {
                 Ok(x) => x,
                 Err(e) => {
                     let _ = dims_tx.send(Err(format!("{e:#}")));

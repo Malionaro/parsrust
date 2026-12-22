@@ -40,6 +40,9 @@ enum Command {
         /// Maximale Capture-Breite (0 = native Aufloesung, Standard; z.B. 1920 zum Begrenzen)
         #[arg(long, default_value_t = 0)]
         max_width: u32,
+        /// Monitor-Index capturen (siehe 'monitors-json'; ohne Angabe: primaerer Monitor)
+        #[arg(long = "monitor-index")]
+        monitor_index: Option<usize>,
         /// Nach N Sekunden beenden (0 = endlos, fuer automatische Tests)
         #[arg(long, default_value_t = 0)]
         seconds: u64,
@@ -158,6 +161,8 @@ enum Command {
         #[arg(long, default_value = "0.0.0.0:47998")]
         listen: String,
     },
+    /// Monitore als JSON auflisten (fuer externe UIs, z.B. C#)
+    MonitorsJson,
     /// Hosts per mDNS suchen und als JSON ausgeben (fuer externe UIs, z.B. C#)
     DiscoverJson {
         /// Suchdauer in Millisekunden
@@ -203,7 +208,7 @@ fn main() {
             relay: None,
             relay_code: None,
         }),
-        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad, relay, relay_code }) => {
+        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, monitor_index, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad, relay, relay_code }) => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -212,6 +217,7 @@ fn main() {
                 bitrate_mbps,
                 test_pattern,
                 max_width,
+                monitor_index,
                 seconds,
                 audio: !no_audio,
                 capture,
@@ -253,6 +259,22 @@ fn main() {
             })
         }
         Some(Command::Relay { listen }) => parsrust::relay::run_relay(&listen),
+        Some(Command::MonitorsJson) => {
+            let arr: Vec<serde_json::Value> = parsrust::capture::list_monitors()
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "index": m.index,
+                        "name": m.name,
+                        "width": m.width,
+                        "height": m.height,
+                        "primary": m.primary,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()));
+            Ok(())
+        }
         Some(Command::DiscoverJson { timeout_ms }) => {
             let found = parsrust::discovery::discover(std::time::Duration::from_millis(timeout_ms))
                 .unwrap_or_default();

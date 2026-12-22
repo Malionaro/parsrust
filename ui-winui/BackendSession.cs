@@ -7,6 +7,8 @@ namespace ParsRustUI;
 
 public sealed record DiscoveredHost(string Instance, string Addr);
 
+public sealed record MonitorInfo(int Index, string Name, int Width, int Height, bool Primary);
+
 /// Owns one Rust client process (--frame-pipe + --input-stdin) and the
 /// named-pipe connection that streams decoded RGBA frames to the UI.
 /// All protocol/streaming logic stays in the Rust backend.
@@ -75,6 +77,36 @@ public sealed class BackendSession : IDisposable
             var instance = el.TryGetProperty("instance", out var i) ? i.GetString() ?? "" : "";
             var addr = el.TryGetProperty("addr", out var a) ? a.GetString() ?? "" : "";
             result.Add(new DiscoveredHost(instance, addr));
+        }
+        return result;
+    }
+
+    public static async Task<List<MonitorInfo>> ListMonitorsAsync(CancellationToken ct = default)
+    {
+        var backend = ResolveBackendPath();
+        var psi = new ProcessStartInfo(backend)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("monitors-json");
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"Backend nicht gestartet: {backend}");
+        var stdout = await proc.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
+        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        var result = new List<MonitorInfo>();
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(stdout) ? "[]" : stdout);
+        foreach (var el in doc.RootElement.EnumerateArray())
+        {
+            var index = el.TryGetProperty("index", out var i) ? i.GetInt32() : 0;
+            var name = el.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+            var width = el.TryGetProperty("width", out var w) ? w.GetInt32() : 0;
+            var height = el.TryGetProperty("height", out var h) ? h.GetInt32() : 0;
+            var primary = el.TryGetProperty("primary", out var p) && p.GetBoolean();
+            result.Add(new MonitorInfo(index, name, width, height, primary));
         }
         return result;
     }
