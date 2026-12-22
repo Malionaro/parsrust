@@ -417,9 +417,24 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
         std::thread::spawn(move || {
             loop {
                 match reader.read_msg_result() {
-                    Ok(Some(ControlMsg::Stats { fps, frames_sent, .. })) => {
+                    Ok(Some(ControlMsg::Stats {
+                        fps,
+                        frames_sent,
+                        bytes_sent,
+                    })) => {
                         stats2.host_fps.store(fps.to_bits() as u64, Ordering::Relaxed);
                         stats2.host_frames_sent.store(frames_sent, Ordering::Relaxed);
+                        if external_ui {
+                            if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                                "fps": fps,
+                                "frames_sent": frames_sent,
+                                "bytes_sent": bytes_sent,
+                            })) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_STATS:{json}");
+                                let _ = out.flush();
+                            }
+                        }
                     }
                     Ok(Some(ControlMsg::Cursor { visible, shape })) => {
                         if external_ui {

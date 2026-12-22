@@ -41,6 +41,8 @@ public sealed partial class MainPage : Page
     private string? _lastClipboardText;
     private bool _clipPollBusy;
     private bool _localCursorHidden;
+    private long _lastStatsBytes = -1;
+    private DateTime _lastStatsAt = DateTime.MinValue;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -649,6 +651,7 @@ public sealed partial class MainPage : Page
             _session.CursorReceived += OnCursorReceived;
             _session.MonitorsReceived += OnMonitorsReceived;
             _session.ClipboardReceived += OnClipboardReceived;
+            _session.StatsReceived += OnStatsReceived;
             _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
                 DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
@@ -717,6 +720,8 @@ public sealed partial class MainPage : Page
         RemoteCursorImage.Visibility = Visibility.Collapsed;
         FallbackCursor.Visibility = Visibility.Collapsed;
         CmbViewerMonitor.Items.Clear();
+        ViewerStatsBorder.Visibility = Visibility.Collapsed;
+        _lastStatsBytes = -1;
         _clipTimer?.Stop();
         SetLocalCursorHidden(false);
         VideoImage.Source = null;
@@ -988,6 +993,55 @@ public sealed partial class MainPage : Page
         {
             _clipPollBusy = false;
         }
+    }
+
+    private static bool _loggedStats;
+
+    private void OnStatsReceived(string json)
+    {
+        if (!_loggedStats)
+        {
+            _loggedStats = true;
+            AppendLog($"[ui] stats received: {(json.Length > 90 ? json[..90] : json)}");
+        }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                var fps = root.TryGetProperty("fps", out var f) ? f.GetDouble() : 0;
+                var frames = root.TryGetProperty("frames_sent", out var fs) ? fs.GetInt64() : 0;
+                var bytes = root.TryGetProperty("bytes_sent", out var b) ? b.GetInt64() : 0;
+                var now = DateTime.UtcNow;
+                var bitrate = "";
+                if (_lastStatsBytes >= 0 && bytes >= _lastStatsBytes)
+                {
+                    var secs = (now - _lastStatsAt).TotalSeconds;
+                    if (secs > 0.2)
+                        bitrate = $" • {(bytes - _lastStatsBytes) * 8.0 / secs / 1_000_000.0:0.0} Mbit/s";
+                }
+                _lastStatsBytes = bytes;
+                _lastStatsAt = now;
+                TxtViewerStats.Text = $"{fps:0} FPS{bitrate} • {frames} Frames";
+                ViewerStatsBorder.Visibility = Visibility.Visible;
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[ui] stats parse failed: {ex.Message}");
+            }
+        });
+    }
+
+    private void CmbScale_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        var tag = (CmbScale.SelectedItem as ComboBoxItem)?.Tag as string;
+        VideoImage.Stretch = tag switch
+        {
+            "none" => Stretch.None,
+            "fill" => Stretch.UniformToFill,
+            _ => Stretch.Uniform,
+        };
     }
 
     private void OnMonitorsReceived(string json)

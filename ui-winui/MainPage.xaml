@@ -338,9 +338,23 @@
                       Margin="16" Width="250" PlaceholderText="Anzeige wählen …"
                       ToolTipService.ToolTip="Anzeige des Hosts wechseln"
                       SelectionChanged="CmbViewerMonitor_SelectionChanged" />
+            <ComboBox x:Name="CmbScale" HorizontalAlignment="Right" VerticalAlignment="Top"
+                      Margin="16,64,16,16" Width="250"
+                      ToolTipService.ToolTip="Bildskalierung im Viewer"
+                      SelectionChanged="CmbScale_SelectionChanged">
+                <ComboBoxItem Content="Einpassen (Fit)" Tag="uniform" IsSelected="True" />
+                <ComboBoxItem Content="Originalgröße (100%)" Tag="none" />
+                <ComboBoxItem Content="Füllen (Crop)" Tag="fill" />
+            </ComboBox>
             <TextBlock x:Name="TxtViewerStatus" Margin="16" HorizontalAlignment="Left"
                        VerticalAlignment="Bottom" Foreground="White"
                        Style="{StaticResource CaptionTextBlockStyle}" />
+            <Border x:Name="ViewerStatsBorder" Margin="16" HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom" Visibility="Collapsed"
+                    Background="#80000000" CornerRadius="6" Padding="8,4">
+                <TextBlock x:Name="TxtViewerStats" Foreground="White"
+                           Style="{StaticResource CaptionTextBlockStyle}" />
+            </Border>
         </Grid>
 
         <!-- Freigabe-Prompt als Overlay: sichtbar auf jeder Seite, auch im Viewer -->
