@@ -43,6 +43,15 @@ public sealed partial class MainPage : Page
     private bool _localCursorHidden;
     private long _lastStatsBytes = -1;
     private DateTime _lastStatsAt = DateTime.MinValue;
+    private bool _intentionalDisconnect;
+    private bool _everConnected;
+    private int _reconnectAttempts;
+    private string? _lastHost;
+    private string? _lastPin;
+    private string? _lastRelaySrv;
+    private string? _lastRelayCode;
+    private int _lastViewerFpsSent = -1;
+    private int _lastViewerBitrateSent = -1;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -643,6 +652,18 @@ public sealed partial class MainPage : Page
             return;
         }
         ErrorBar.IsOpen = false;
+        _intentionalDisconnect = false;
+        _reconnectAttempts = 0;
+        _everConnected = false;
+        _lastHost = host;
+        _lastPin = InputPin.Password;
+        _lastRelaySrv = relaySrv;
+        _lastRelayCode = relayCode;
+        StartSession();
+    }
+
+    private void StartSession()
+    {
         try
         {
             _session?.Dispose();
@@ -654,23 +675,46 @@ public sealed partial class MainPage : Page
             _session.StatsReceived += OnStatsReceived;
             _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
-                DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
+                DispatcherQueue.TryEnqueue(() => OnSessionEnded(reason));
             _session.StartClient(
-                host,
-                InputPin.Password,
+                _lastHost ?? "",
+                _lastPin ?? "",
                 (int)FpsSlider.Value,
                 (int)BitrateSlider.Value,
                 ToggleAudio.IsOn,
                 ToggleProtoV2.IsOn,
-                relaySrv,
-                relayCode);
+                _lastRelaySrv,
+                _lastRelayCode);
         }
         catch (Exception ex)
         {
             ShowError("Verbinden fehlgeschlagen", ex.Message);
             return;
         }
-        ShowViewer(relaySrv != null ? $"Relay {relaySrv} (Code {relayCode})" : host);
+        ShowViewer(_lastRelaySrv != null ? $"Relay {_lastRelaySrv} (Code {_lastRelayCode})" : _lastHost ?? "");
+    }
+
+    private void OnSessionEnded(string reason)
+    {
+        if (!_intentionalDisconnect && _everConnected && _reconnectAttempts < 5)
+        {
+            _reconnectAttempts++;
+            var delayMs = Math.Min(3000 * _reconnectAttempts, 10000);
+            AppendLog($"[ui] Verbindung getrennt ({reason}) — Reconnect {_reconnectAttempts}/5 in {delayMs / 1000}s");
+            DisconnectUi($"Getrennt ({reason}) — neuer Versuch {_reconnectAttempts}/5 in {delayMs / 1000}s …");
+            _ = ReconnectAfterDelayAsync(delayMs);
+        }
+        else
+        {
+            DisconnectUi(reason);
+        }
+    }
+
+    private async Task ReconnectAfterDelayAsync(int delayMs)
+    {
+        try { await Task.Delay(delayMs); } catch { return; }
+        if (_intentionalDisconnect) return;
+        StartSession();
     }
 
     [DllImport("user32.dll")]
@@ -702,6 +746,10 @@ public sealed partial class MainPage : Page
         TxtViewerStatus.Text = $"Verbinde mit {host} …";
         SetLocalCursorHidden(true);
         _clipTimer?.Start();
+        _lastViewerFpsSent = (int)FpsSlider.Value;
+        ViewerFpsSlider.Value = FpsSlider.Value;
+        _lastViewerBitrateSent = (int)BitrateSlider.Value;
+        ViewerBitrateSlider.Value = BitrateSlider.Value;
         VideoImage.Focus(FocusState.Programmatic);
     }
 
@@ -746,8 +794,31 @@ public sealed partial class MainPage : Page
         }
     }
 
+    private void ViewerFpsSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        var v = (int)e.NewValue;
+        TxtViewerFps.Text = $"FPS: {v}";
+        if (v == _lastViewerFpsSent) return;
+        _lastViewerFpsSent = v;
+        _session?.SendInput(FormattableString.Invariant(
+            $"{{\"kind\":\"set_fps\",\"fps\":{v}}}"));
+    }
+
+    private void ViewerBitrateSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        var v = (int)e.NewValue;
+        TxtViewerBitrate.Text = $"Bitrate: {v} Mbit/s";
+        if (v == _lastViewerBitrateSent) return;
+        _lastViewerBitrateSent = v;
+        _session?.SendInput(FormattableString.Invariant(
+            $"{{\"kind\":\"set_bitrate\",\"bitrate_mbps\":{v}}}"));
+    }
+
     private void BtnDisconnect_Click(object sender, RoutedEventArgs e)
-        => DisconnectUi("Getrennt.");
+    {
+        _intentionalDisconnect = true;
+        DisconnectUi("Getrennt.");
+    }
 
     // Runs on the pipe reader thread; the actual bitmap upload happens on
     // the UI thread via the dispatcher.
@@ -778,6 +849,7 @@ public sealed partial class MainPage : Page
 
     private void OnFrameReceived(uint seq, int w, int h, byte[] rgba)
     {
+        _everConnected = true;
         if (!_loggedFirstFrame)
         {
             _loggedFirstFrame = true;

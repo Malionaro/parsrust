@@ -395,6 +395,30 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                             }
                         }
                         continue;
+                    } else if v.get("kind").and_then(|k| k.as_str()) == Some("set_fps") {
+                        if let Some(fps) = v.get("fps").and_then(|x| x.as_u64()) {
+                            if let Ok(mut w) = writer_in.lock() {
+                                let _ = write_msg(
+                                    &mut *w,
+                                    &ControlMsg::SetFps {
+                                        fps: fps.clamp(5, 240) as u32,
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    } else if v.get("kind").and_then(|k| k.as_str()) == Some("set_bitrate") {
+                        if let Some(br) = v.get("bitrate_mbps").and_then(|x| x.as_u64()) {
+                            if let Ok(mut w) = writer_in.lock() {
+                                let _ = write_msg(
+                                    &mut *w,
+                                    &ControlMsg::SetBitrate {
+                                        bitrate_mbps: (br.clamp(1, 50)) as u32,
+                                    },
+                                );
+                            }
+                        }
+                        continue;
                     }
                 }
                 if let Ok(event) = serde_json::from_str::<crate::protocol::InputEvent>(trimmed) {

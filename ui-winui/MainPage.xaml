@@ -346,6 +346,23 @@
                 <ComboBoxItem Content="Originalgröße (100%)" Tag="none" />
                 <ComboBoxItem Content="Füllen (Crop)" Tag="fill" />
             </ComboBox>
+            <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="16"
+                    Background="#80000000" CornerRadius="6" Padding="12,8">
+                <StackPanel Orientation="Horizontal" Spacing="16">
+                    <StackPanel Spacing="2">
+                        <TextBlock x:Name="TxtViewerFps" Text="FPS: 60" Foreground="White"
+                                   Style="{StaticResource CaptionTextBlockStyle}" />
+                        <Slider x:Name="ViewerFpsSlider" Minimum="15" Maximum="120" Width="150"
+                                ValueChanged="ViewerFpsSlider_ValueChanged" />
+                    </StackPanel>
+                    <StackPanel Spacing="2">
+                        <TextBlock x:Name="TxtViewerBitrate" Text="Bitrate: 10 Mbit/s" Foreground="White"
+                                   Style="{StaticResource CaptionTextBlockStyle}" />
+                        <Slider x:Name="ViewerBitrateSlider" Minimum="1" Maximum="20" Width="150"
+                                ValueChanged="ViewerBitrateSlider_ValueChanged" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
             <TextBlock x:Name="TxtViewerStatus" Margin="16" HorizontalAlignment="Left"
                        VerticalAlignment="Bottom" Foreground="White"
                        Style="{StaticResource CaptionTextBlockStyle}" />
