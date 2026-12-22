@@ -96,6 +96,12 @@ pub enum ControlMsg {
     SetMonitor {
         index: u32,
     },
+    /// Bidirectional clipboard text sync (host polls its clipboard and
+    /// sends changes; the client applies received text locally and can
+    /// send its own clipboard text back the same way).
+    Clipboard {
+        text: String,
+    },
 }
 
 /// One capturable display as advertised by the host (`Monitors`).

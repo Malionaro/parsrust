@@ -11,6 +11,7 @@ using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace ParsRustUI;
 
@@ -35,6 +36,9 @@ public sealed partial class MainPage : Page
     private Updater.UpdateInfo? _pendingUpdate;
     private string? _downloadedMsi;
     private bool _applyingMonitors;
+    private DispatcherTimer? _clipTimer;
+    private string? _lastClipboardText;
+    private bool _clipPollBusy;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -52,6 +56,8 @@ public sealed partial class MainPage : Page
     public MainPage()
     {
         InitializeComponent();
+        _clipTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _clipTimer.Tick += ClipTimer_Tick;
         LoadSettings();
         Loaded += MainPage_Loaded;
         Unloaded += (_, _) =>
@@ -640,6 +646,7 @@ public sealed partial class MainPage : Page
             _session.FrameReceived += OnFrameReceived;
             _session.CursorReceived += OnCursorReceived;
             _session.MonitorsReceived += OnMonitorsReceived;
+            _session.ClipboardReceived += OnClipboardReceived;
             _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
                 DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
@@ -678,6 +685,8 @@ public sealed partial class MainPage : Page
         MainNav.Visibility = Visibility.Collapsed;
         ViewerGrid.Visibility = Visibility.Visible;
         TxtViewerStatus.Text = $"Verbinde mit {host} …";
+        VideoImage.ProtectedCursor = new CoreCursor(CoreCursorType.None, 1);
+        _clipTimer?.Start();
         VideoImage.Focus(FocusState.Programmatic);
     }
 
@@ -696,6 +705,8 @@ public sealed partial class MainPage : Page
         RemoteCursorImage.Visibility = Visibility.Collapsed;
         FallbackCursor.Visibility = Visibility.Collapsed;
         CmbViewerMonitor.Items.Clear();
+        _clipTimer?.Stop();
+        VideoImage.ProtectedCursor = new CoreCursor(CoreCursorType.Arrow, 1);
         VideoImage.Source = null;
         _inViewer = false;
         ViewerGrid.Visibility = Visibility.Collapsed;
@@ -918,6 +929,52 @@ public sealed partial class MainPage : Page
     }
 
     private static bool _loggedCursor;
+
+    private void OnClipboardReceived(string text)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _lastClipboardText = text;
+            try
+            {
+                var package = new DataPackage();
+                package.SetText(text);
+                Clipboard.SetContent(package);
+                AppendLog($"[ui] clipboard vom host uebernommen ({text.Length} Zeichen)");
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[ui] clipboard setzen fehlgeschlagen: {ex.Message}");
+            }
+        });
+    }
+
+    private async void ClipTimer_Tick(object? sender, object e)
+    {
+        if (_clipPollBusy || !_inViewer) return;
+        _clipPollBusy = true;
+        try
+        {
+            var content = Clipboard.GetContent();
+            if (!content.Contains(StandardDataFormats.Text)) return;
+            var text = await content.GetTextAsync();
+            if (string.IsNullOrEmpty(text) || text.Length > 262144) return;
+            if (text == _lastClipboardText) return;
+            _lastClipboardText = text;
+            var json = JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["kind"] = "clipboard",
+                ["text"] = text,
+            });
+            _session?.SendInput(json);
+            AppendLog("[ui] clipboard an host gesendet");
+        }
+        catch { }
+        finally
+        {
+            _clipPollBusy = false;
+        }
+    }
 
     private void OnMonitorsReceived(string json)
     {

@@ -1140,6 +1140,44 @@ fn handle_session(
     #[cfg(not(windows))]
     let cursor_handle: Option<std::thread::JoinHandle<()>> = None;
 
+    // Clipboard sync: poll the host clipboard and send changes to the
+    // client. `clip_last` is seeded with the current content (no initial
+    // send) and updated by the reader when the client sends its text.
+    let clip_last: Arc<Mutex<String>> =
+        Arc::new(Mutex::new(crate::media::clipboard::get_text().unwrap_or_default()));
+    let clip_handle = {
+        let stop_cl = stop.clone();
+        let writer_cl = writer.clone();
+        let last_cl = clip_last.clone();
+        std::thread::spawn(move || {
+            while !stop_cl.load(Ordering::SeqCst) {
+                if let Some(text) = crate::media::clipboard::get_text() {
+                    if text.len() <= 262_144 {
+                        let changed = {
+                            let mut last = last_cl.lock().unwrap();
+                            if *last != text {
+                                *last = text.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            eprintln!(
+                                "Host: Zwischenablage gesendet ({} Zeichen)",
+                                text.chars().count()
+                            );
+                            if let Ok(mut w) = writer_cl.lock() {
+                                let _ = write_msg(&mut *w, &ControlMsg::Clipboard { text });
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        })
+    };
+
     // Input thread (this thread): TCP reader -> enigo.
     let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
     if cfg.gamepad {
@@ -1169,6 +1207,17 @@ fn handle_session(
                             hi.set_dims(dims.0, dims.1);
                         }
                         hi.apply(&event);
+                    }
+                }
+                ControlMsg::Clipboard { text } => {
+                    if text.len() <= 262_144 {
+                        *clip_last.lock().unwrap() = text.clone();
+                        if crate::media::clipboard::set_text(&text) {
+                            eprintln!(
+                                "Host: Zwischenablage vom Client uebernommen ({} Zeichen)",
+                                text.chars().count()
+                            );
+                        }
                     }
                 }
                 ControlMsg::SetMonitor { index } => {
@@ -1245,6 +1294,7 @@ fn handle_session(
     if let Some(h) = cursor_handle {
         let _ = h.join();
     }
+    let _ = clip_handle.join();
     println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete, {} Gamepad-Updates).",
         frames_sent.load(Ordering::Relaxed), audio_sent.load(Ordering::Relaxed),
         host_input.as_ref().map(|hi| hi.pad_updates()).unwrap_or(0));

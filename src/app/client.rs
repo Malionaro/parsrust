@@ -381,6 +381,20 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                             }
                         }
                         continue;
+                    } else if v.get("kind").and_then(|k| k.as_str()) == Some("clipboard") {
+                        if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
+                            if t.len() <= 262_144 {
+                                if let Ok(mut w) = writer_in.lock() {
+                                    let _ = write_msg(
+                                        &mut *w,
+                                        &ControlMsg::Clipboard {
+                                            text: t.to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        continue;
                     }
                 }
                 if let Ok(event) = serde_json::from_str::<crate::protocol::InputEvent>(trimmed) {
@@ -430,6 +444,19 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                                 let _ = writeln!(out, "PARSRUST_MONITORS:{json}");
                                 let _ = out.flush();
                             }
+                        }
+                    }
+                    Ok(Some(ControlMsg::Clipboard { text })) => {
+                        if external_ui {
+                            if let Ok(json) =
+                                serde_json::to_string(&serde_json::json!({"text": text}))
+                            {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_CLIPBOARD:{json}");
+                                let _ = out.flush();
+                            }
+                        } else {
+                            crate::media::clipboard::set_text(&text);
                         }
                     }
                     Ok(Some(_)) => {}
