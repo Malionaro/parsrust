@@ -2,7 +2,7 @@
 # Requires: .NET SDK, WiX Toolset v5 (`dotnet tool install --global wix`),
 #           and an already-built release ParsRust.exe in the repo root (or CARGO_TARGET_DIR).
 param(
-    [string]$Version = "0.1.2"
+    [string]$Version = "0.1.3"
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot

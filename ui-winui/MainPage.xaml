@@ -55,6 +55,15 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
 
+                        <InfoBar x:Name="UpdateBar" IsOpen="False" IsClosable="False" Severity="Success"
+                                 Title="Neue Version verfügbar">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="BtnInstallUpdate" Content="Jetzt aktualisieren"
+                                        Style="{StaticResource AccentButtonStyle}"
+                                        Click="BtnInstallUpdate_Click" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
+
                         <InfoBar x:Name="ErrorBar" IsOpen="False" IsClosable="True" Severity="Error"
                                  Title="Fehler" />
 
@@ -175,6 +184,10 @@
                                            Style="{StaticResource CaptionTextBlockStyle}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
+                                <Button Content="Nach Updates suchen" Click="BtnCheckUpdates_Click" Margin="0,6,0,0" />
+                                <TextBlock Text="Die App prüft GitHub-Releases automatisch beim Start."
+                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <Button Content="Zurück zu Computers" Click="BtnBack_Click" Margin="0,6,0,0" />
                             </StackPanel>
                         </Border>

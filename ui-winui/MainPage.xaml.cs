@@ -30,6 +30,8 @@ public sealed partial class MainPage : Page
     private double _cursorX, _cursorY;
     private int _cursorHotX, _cursorHotY;
     private SoftwareBitmapSource? _cursorSbs;
+    private Updater.UpdateInfo? _pendingUpdate;
+    private string? _downloadedMsi;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -144,6 +146,93 @@ public sealed partial class MainPage : Page
     {
         await LoadMonitorsAsync();
         await RefreshHostsAsync();
+        _ = DelayedCheckAsync();
+    }
+
+    private bool _startupUpdateCheckDone;
+
+    private async Task DelayedCheckAsync()
+    {
+        if (_startupUpdateCheckDone) return;
+        _startupUpdateCheckDone = true;
+        try { await Task.Delay(3000); } catch { }
+        await CheckForUpdatesAsync(silent: true);
+    }
+
+    private async Task CheckForUpdatesAsync(bool silent)
+    {
+        try
+        {
+            AppendLog("[updater] pruefe GitHub Releases …");
+            var info = await Updater.CheckAsync();
+            if (info == null)
+            {
+                AppendLog("[updater] keine neue Version");
+                if (!silent)
+                {
+                    UpdateBar.Severity = InfoBarSeverity.Informational;
+                    UpdateBar.Title = "Keine neue Version";
+                    UpdateBar.Message = $"ParsRust {Updater.CurrentVersion()} ist aktuell.";
+                    UpdateBar.IsOpen = true;
+                }
+                return;
+            }
+            _pendingUpdate = info;
+            UpdateBar.Severity = InfoBarSeverity.Success;
+            UpdateBar.Title = $"Neue Version {info.Version} verfügbar";
+            UpdateBar.Message = $"ParsRust {info.Version} ist auf GitHub erschienen. Jetzt aktualisieren?";
+            UpdateBar.IsOpen = true;
+            AppendLog($"[updater] neue Version {info.Version} gefunden");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[updater] Pruefung fehlgeschlagen: {ex.Message}");
+            if (!silent) ShowError("Update-Prüfung fehlgeschlagen", ex.Message);
+        }
+    }
+
+    private void BtnCheckUpdates_Click(object sender, RoutedEventArgs e)
+        => _ = CheckForUpdatesAsync(silent: false);
+
+    private async void BtnInstallUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        var info = _pendingUpdate;
+        if (info == null) return;
+        BtnInstallUpdate.IsEnabled = false;
+        try
+        {
+            UpdateBar.Message = $"Lade Update {info.Version} …";
+            var progress = new Progress<int>(pct =>
+            {
+                UpdateBar.Message = $"Lade Update {info.Version} … {pct}%";
+            });
+            var path = await Updater.DownloadAsync(info, progress);
+            _downloadedMsi = path;
+            var len = new FileInfo(path).Length;
+            AppendLog($"[updater] MSI heruntergeladen: {path} ({len} Byte, erwartet {info.Size})");
+            if (info.Size > 0 && len != info.Size)
+                throw new InvalidOperationException(
+                    $"Download unvollstaendig: {len} statt {info.Size} Byte.");
+            if (Updater.IsDryRun)
+            {
+                UpdateBar.Message = $"[DryRun] MSI heruntergeladen: {path} ({len} Byte) – Installation uebersprungen.";
+                AppendLog("[updater] DryRun: Installation uebersprungen");
+                return;
+            }
+            UpdateBar.Message = "Installiere Update … Bitte ggf. UAC bestätigen. Die App startet neu.";
+            Process.Start(new ProcessStartInfo("msiexec.exe", $"/i \"{path}\" /passive /norestart")
+            {
+                UseShellExecute = true,
+            });
+            await Task.Delay(1500);
+            Application.Current.Exit();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[updater] Update fehlgeschlagen: {ex}");
+            ShowError("Update fehlgeschlagen", ex.Message);
+            BtnInstallUpdate.IsEnabled = true;
+        }
     }
 
     private async Task LoadMonitorsAsync()
