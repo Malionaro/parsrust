@@ -467,12 +467,14 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
         });
     }
 
-    // Playback (GUI only): WASAPI render thread draining the audio queue.
+    // Playback: WASAPI render thread draining the audio queue. Active in
+    // GUI mode and in external-UI (frame-pipe) mode so WinUI/C# front-ends
+    // get sound too; muted automatically on failure.
     // Kept alive until display::run returns; muted automatically on failure.
     let (playback_queue, _audio_handle): (
         Option<crate::audio::AudioQueue>,
         Option<std::thread::JoinHandle<()>>,
-    ) = if !cfg.headless && cfg.audio && host_audio {
+    ) = if (!cfg.headless || cfg.frame_pipe.is_some()) && cfg.audio && host_audio {
         let q = crate::audio::new_queue();
         let h = crate::audio::spawn_playback(q.clone(), stop.clone());
         (Some(q), Some(h))

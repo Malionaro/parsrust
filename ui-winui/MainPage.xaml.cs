@@ -746,8 +746,15 @@ public sealed partial class MainPage : Page
         UpdateCursorPosition();
     }
 
+    private static bool _loggedCursor;
+
     private void OnCursorReceived(bool visible, string shapeJson)
     {
+        if (!_loggedCursor)
+        {
+            _loggedCursor = true;
+            AppendLog($"cursor event visible={visible} shape={(shapeJson.Length > 80 ? shapeJson[..80] : shapeJson)}");
+        }
         DispatcherQueue.TryEnqueue(() => _ = ApplyCursorAsync(visible, shapeJson));
     }
 

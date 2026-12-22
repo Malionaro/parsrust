@@ -15,10 +15,18 @@ $msi = Join-Path $outDir "ParsRust-Setup-$Version-x64.msi"
 # Stop running app/backend so files aren't locked.
 Get-Process ParsRustUI -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-# Ensure latest Rust backend exists in repo root.
+# Ensure latest Rust backend exists (repo root first, then cargo target dir).
 $backendRoot = Join-Path $repo "ParsRust.exe"
 if (-not (Test-Path $backendRoot)) {
-    throw "ParsRust.exe nicht im Repo-Root gefunden. Zuerst 'cargo build --release' ausfuehren."
+    $candidates = @()
+    if ($env:CARGO_TARGET_DIR) { $candidates += (Join-Path $env:CARGO_TARGET_DIR "release\parsrust.exe") }
+    $candidates += "E:\DevCaches\cargo-target\release\parsrust.exe"
+    $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $found) {
+        throw "ParsRust.exe nicht gefunden (Repo-Root oder CARGO_TARGET_DIR). Zuerst 'cargo build --release' ausfuehren."
+    }
+    Write-Host "Backend aus Cargo-Target: $found"
+    Copy-Item -Force $found $backendRoot
 }
 
 # Clean staging dir and publish self-contained WinUI 3 app.
