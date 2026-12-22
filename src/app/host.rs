@@ -800,6 +800,7 @@ fn handle_session(
                 };
             let mut current_monitor = monitor_index;
             println!("Encoder: {}", encoder.backend_name());
+            let mut last_stats_at = Instant::now();
             if dims_tx.send(Ok((enc_w, enc_h, _iw, _ih))).is_err() {
                 return;
             }
@@ -848,6 +849,19 @@ fn handle_session(
                                 ),
                             }
                         }
+                    }
+                }
+                // Time-based stats (also on static desktops where the
+                // frame-count trigger below may not fire for a long time).
+                if last_stats_at.elapsed() >= Duration::from_secs(2) {
+                    last_stats_at = Instant::now();
+                    let stats = ControlMsg::Stats {
+                        fps: encoder.fps() as f32,
+                        frames_sent: frames2.load(Ordering::Relaxed),
+                        bytes_sent: bytes2.load(Ordering::Relaxed),
+                    };
+                    if let Ok(mut w) = writer2.lock() {
+                        let _ = write_msg(&mut *w, &stats);
                     }
                 }
                 match start_rx.recv_timeout(Duration::from_millis(100)) {
@@ -951,7 +965,8 @@ fn handle_session(
                     break;
                 }
                 let sent = frames2.fetch_add(1, Ordering::Relaxed) + 1;
-                if sent % (fps as u64 * 2).max(1) == 0 {
+                if sent % (fps as u64 * 2).max(1) == 0 || last_stats_at.elapsed() >= Duration::from_secs(2) {
+                    last_stats_at = Instant::now();
                     let stats = ControlMsg::Stats {
                         fps: encoder.fps() as f32,
                         frames_sent: sent,

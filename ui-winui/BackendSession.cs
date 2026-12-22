@@ -29,6 +29,8 @@ public sealed class BackendSession : IDisposable
     public event Action<string>? MonitorsReceived;
     /// Clipboard text received from the host (PARSRUST_CLIPBOARD line).
     public event Action<string>? ClipboardReceived;
+    /// Stream stats JSON from the host (PARSRUST_STATS line).
+    public event Action<string>? StatsReceived;
     /// Raised when the pipe/backend goes away (not on intentional Stop()).
     public event Action<string>? SessionEnded;
     /// Backend stdout/stderr lines (diagnostics).
@@ -167,6 +169,12 @@ public sealed class BackendSession : IDisposable
                 string? line;
                 while ((line = await _proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false)) != null)
                 {
+                    if (line.StartsWith("PARSRUST_STATS:", StringComparison.Ordinal))
+                    {
+                        LogLine?.Invoke(line);
+                        StatsReceived?.Invoke(line["PARSRUST_STATS:".Length..]);
+                        continue;
+                    }
                     if (line.StartsWith("PARSRUST_CLIPBOARD:", StringComparison.Ordinal))
                     {
                         var json = line["PARSRUST_CLIPBOARD:".Length..];
