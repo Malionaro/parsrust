@@ -12,6 +12,7 @@ using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
+using System.Runtime.InteropServices;
 
 namespace ParsRustUI;
 
@@ -39,6 +40,7 @@ public sealed partial class MainPage : Page
     private DispatcherTimer? _clipTimer;
     private string? _lastClipboardText;
     private bool _clipPollBusy;
+    private bool _localCursorHidden;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -668,6 +670,16 @@ public sealed partial class MainPage : Page
         ShowViewer(relaySrv != null ? $"Relay {relaySrv} (Code {relayCode})" : host);
     }
 
+    [DllImport("user32.dll")]
+    private static extern int ShowCursor(bool bShow);
+
+    private void SetLocalCursorHidden(bool hidden)
+    {
+        if (hidden == _localCursorHidden) return;
+        _localCursorHidden = hidden;
+        ShowCursor(!hidden);
+    }
+
     private void ShowViewer(string host)
     {
         _inViewer = true;
@@ -685,7 +697,7 @@ public sealed partial class MainPage : Page
         MainNav.Visibility = Visibility.Collapsed;
         ViewerGrid.Visibility = Visibility.Visible;
         TxtViewerStatus.Text = $"Verbinde mit {host} …";
-        VideoImage.ProtectedCursor = new CoreCursor(CoreCursorType.None, 1);
+        SetLocalCursorHidden(true);
         _clipTimer?.Start();
         VideoImage.Focus(FocusState.Programmatic);
     }
@@ -706,7 +718,7 @@ public sealed partial class MainPage : Page
         FallbackCursor.Visibility = Visibility.Collapsed;
         CmbViewerMonitor.Items.Clear();
         _clipTimer?.Stop();
-        VideoImage.ProtectedCursor = new CoreCursor(CoreCursorType.Arrow, 1);
+        SetLocalCursorHidden(false);
         VideoImage.Source = null;
         _inViewer = false;
         ViewerGrid.Visibility = Visibility.Collapsed;
@@ -906,6 +918,7 @@ public sealed partial class MainPage : Page
     private void ViewerGrid_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
         _cursorInsideViewer = true;
+        SetLocalCursorHidden(true);
         var pos = e.GetCurrentPoint(CursorOverlay).Position;
         _cursorX = pos.X;
         _cursorY = pos.Y;
@@ -915,6 +928,7 @@ public sealed partial class MainPage : Page
     private void ViewerGrid_PointerExited(object sender, PointerRoutedEventArgs e)
     {
         _cursorInsideViewer = false;
+        SetLocalCursorHidden(false);
         UpdateCursorPosition();
     }
 

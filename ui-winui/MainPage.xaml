@@ -55,17 +55,19 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
 
-                        <InfoBar x:Name="UpdateBar" IsOpen="False" IsClosable="False" Severity="Success"
-                                 Title="Neue Version verfügbar">
-                            <InfoBar.ActionButton>
-                                <Button x:Name="BtnInstallUpdate" Content="Jetzt aktualisieren"
-                                        Style="{StaticResource AccentButtonStyle}"
-                                        Click="BtnInstallUpdate_Click" />
-                            </InfoBar.ActionButton>
-                        </InfoBar>
+                        <StackPanel Spacing="8">
+                            <InfoBar x:Name="UpdateBar" IsOpen="False" IsClosable="False" Severity="Success"
+                                     Title="Neue Version verfügbar">
+                                <InfoBar.ActionButton>
+                                    <Button x:Name="BtnInstallUpdate" Content="Jetzt aktualisieren"
+                                            Style="{StaticResource AccentButtonStyle}"
+                                            Click="BtnInstallUpdate_Click" />
+                                </InfoBar.ActionButton>
+                            </InfoBar>
 
-                        <InfoBar x:Name="ErrorBar" IsOpen="False" IsClosable="True" Severity="Error"
-                                 Title="Fehler" />
+                            <InfoBar x:Name="ErrorBar" IsOpen="False" IsClosable="True" Severity="Error"
+                                     Title="Fehler" />
+                        </StackPanel>
 
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel Spacing="14">
