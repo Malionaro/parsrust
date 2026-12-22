@@ -79,6 +79,9 @@ enum Command {
         /// Numerischer Relay-Code (z.B. 424242), zusammen mit --relay
         #[arg(long = "relay-code")]
         relay_code: Option<String>,
+        /// PIN-Pruefung deaktivieren (jeder Client darf verbinden; nur vertrauenswuerdiges Netz!)
+        #[arg(long = "no-pin")]
+        no_pin: bool,
     },
     /// Client: Video empfangen/decodieren/anzeigen, Eingaben zurueck an den Host senden.
     Client {
@@ -208,7 +211,7 @@ fn main() {
             relay: None,
             relay_code: None,
         }),
-        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, monitor_index, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad, relay, relay_code }) => {
+        Some(Command::Host { listen, pin, auto_accept, fps, bitrate_mbps, test_pattern, max_width, monitor_index, seconds, no_audio, capture, no_discovery, pin_lockout_secs, encoder, proto_v2, no_proto_v2, allow_cleartext_v1, gamepad, relay, relay_code, no_pin }) => {
             parsrust::host::run_host(parsrust::host::HostConfig {
                 listen,
                 pin,
@@ -229,6 +232,7 @@ fn main() {
                 gamepad,
                 relay,
                 relay_code,
+                no_pin,
             })
         }
         Some(Command::Client { host, pin, fps, bitrate_mbps, headless, save_frame, seconds, todo_file, no_audio, simulate_loss, discover, native_sidebar, proto_v2, no_proto_v2, host_key, expect_fingerprint, accept_host_key, gamepad, launcher, no_launcher, frame_pipe, input_stdin, relay, relay_code }) => {

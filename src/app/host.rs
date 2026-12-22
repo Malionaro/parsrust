@@ -50,12 +50,16 @@ pub struct HostConfig {
     pub relay: Option<String>,
     /// Numeric relay pairing code (e.g. "424242") used together with `relay`.
     pub relay_code: Option<String>,
+    /// PIN check disabled (--no-pin; only for trusted networks).
+    pub no_pin: bool,
 }
 
 struct PinState {
     pin: String,
     wrong_attempts: u32,
     locked_until: Option<Instant>,
+    /// --no-pin: every attempt is accepted (trusted networks only).
+    disabled: bool,
 }
 
 pub enum PinGate {
@@ -77,6 +81,9 @@ impl PinState {
         lockout: Duration,
         peer: &str,
     ) -> PinGate {
+        if self.disabled {
+            return PinGate::Accepted;
+        }
         if let Some(until) = self.locked_until {
             if now < until {
                 return PinGate::Locked(until.duration_since(now).as_secs().max(1));
@@ -205,8 +212,11 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
         pin: String::new(),
         wrong_attempts: 0,
         locked_until: None,
+        disabled: cfg.no_pin,
     }));
-    let initial_pin = if cfg.pin.is_empty() {
+    let initial_pin = if cfg.no_pin {
+        String::new()
+    } else if cfg.pin.is_empty() {
         generate_pin(&pin_state)
     } else {
         pin_state.lock().unwrap().pin = cfg.pin.clone();
@@ -229,9 +239,21 @@ pub fn run_host(cfg: HostConfig) -> Result<()> {
         None
     };
 
+    // UDP discovery responder (broadcast probes; also reachable across
+    // routed VPN subnets where mDNS multicast does not propagate).
+    let _udp_discovery = if cfg.discovery {
+        Some(crate::discovery::spawn_udp_responder(port))
+    } else {
+        None
+    };
+
     println!("ParsRust Host (open-source Parsec-Alternative)");
     println!("  Adresse : {ip}:{port}   (auch 127.0.0.1:{port} lokal)");
-    println!("  PIN     : {initial_pin}");
+    if cfg.no_pin {
+        println!("  PIN     : (keine - offen, nur vertrauenswuerdiges Netz!)");
+    } else {
+        println!("  PIN     : {initial_pin}");
+    }
     println!("  Stream  : {} fps, {} Mbit/s, H.264/UDP, max. Breite {}", cfg.fps, cfg.bitrate_mbps, if cfg.max_width == 0 { "nativ".into() } else { cfg.max_width.to_string() });
     if cfg.test_pattern {
         println!("  Quelle  : TESTMUSTER (kein echtes Capture)");
@@ -507,6 +529,13 @@ fn make_source(
         let (iw, ih) = (s.real_width(), s.real_height());
         Ok((Source::Screen(s), w, h, iw, ih))
     }
+    // A chosen index refers to the xcap enumeration (monitors-json / UI
+    // list). Route indexed requests through xcap so the user's selection
+    // is exactly the streamed display (scrap enumeration order differs
+    // and includes virtual adapters), unless scrap was explicit.
+    if monitor_index.is_some() && capture != "scrap" {
+        return screen_source(max_width, monitor_index);
+    }
     #[cfg(windows)]
     {
         if capture != "xcap" {
@@ -730,6 +759,12 @@ fn handle_session(
         std::sync::mpsc::channel::<std::result::Result<(u32, u32, u32, u32), String>>();
     let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
 
+    // Mid-session monitor switching: the client sets pending_monitor, the
+    // send thread rebuilds its capture source; input_dims tracks the real
+    // size of the currently streamed monitor for absolute mouse mapping.
+    let pending_monitor: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
+    let input_dims: Arc<Mutex<(u32, u32)>> = Arc::new(Mutex::new((0, 0)));
+
     // Send thread: capture -> encode -> fragment -> UDP.
     let send_handle = {
         let stop2 = stop.clone();
@@ -740,6 +775,8 @@ fn handle_session(
         let fps_target2 = target_fps.clone();
         let bytes2 = bytes_sent.clone();
         let writer2 = writer.clone();
+        let pending_s = pending_monitor.clone();
+        let input_dims_s = input_dims.clone();
         let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
         let fps = cfg.fps.max(1);
         std::thread::spawn(move || {
@@ -761,6 +798,7 @@ fn handle_session(
                         return;
                     }
                 };
+            let mut current_monitor = monitor_index;
             println!("Encoder: {}", encoder.backend_name());
             if dims_tx.send(Ok((enc_w, enc_h, _iw, _ih))).is_err() {
                 return;
@@ -768,6 +806,49 @@ fn handle_session(
             loop {
                 if stop2.load(Ordering::SeqCst) {
                     return;
+                }
+                // Mid-session monitor switch (client SetMonitor): rebuild
+                // the capture source; the encoder rebuilds itself on the
+                // dimension change (next encode sees new frame size).
+                if !test_pattern {
+                    if let Some(idx) = pending_s.lock().unwrap().take() {
+                        if current_monitor != Some(idx) {
+                            match make_source(false, max_width, &capture_backend, Some(idx)) {
+                                Ok((s, w2, h2, iw2, ih2)) => {
+                                    source = s;
+                                    current_monitor = Some(idx);
+                                    *input_dims_s.lock().unwrap() =
+                                        (iw2.max(w2), ih2.max(h2));
+                                    eprintln!(
+                                        "Host: Monitor gewechselt zu Index {idx} ({iw2}x{ih2})"
+                                    );
+                                    if let Ok(mut w) = writer2.lock() {
+                                        let monitors: Vec<crate::protocol::MonitorSpec> =
+                                            crate::capture::list_monitors()
+                                                .into_iter()
+                                                .map(|m| crate::protocol::MonitorSpec {
+                                                    index: m.index as u32,
+                                                    name: m.name,
+                                                    width: m.width,
+                                                    height: m.height,
+                                                    primary: m.primary,
+                                                })
+                                                .collect();
+                                        let _ = write_msg(
+                                            &mut *w,
+                                            &ControlMsg::Monitors {
+                                                current: idx as u32,
+                                                monitors,
+                                            },
+                                        );
+                                    }
+                                }
+                                Err(e) => eprintln!(
+                                    "Host: Monitorwechsel auf Index {idx} fehlgeschlagen: {e:#}"
+                                ),
+                            }
+                        }
+                    }
                 }
                 match start_rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(()) => break,
@@ -906,6 +987,37 @@ fn handle_session(
         audio: negotiated_audio,
         version: if secure { 2 } else { 1 },
     })?;
+    *input_dims.lock().unwrap() = (input_w.max(width), input_h.max(height));
+    {
+        let monitors: Vec<crate::protocol::MonitorSpec> = crate::capture::list_monitors()
+            .into_iter()
+            .map(|m| crate::protocol::MonitorSpec {
+                index: m.index as u32,
+                name: m.name,
+                width: m.width,
+                height: m.height,
+                primary: m.primary,
+            })
+            .collect();
+        let current = cfg.monitor_index.unwrap_or_else(|| {
+            monitors
+                .iter()
+                .find(|m| m.primary)
+                .map(|m| m.index as usize)
+                .unwrap_or(0)
+        });
+        if !monitors.is_empty() {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write_msg(
+                    &mut *w,
+                    &ControlMsg::Monitors {
+                        current: current as u32,
+                        monitors,
+                    },
+                );
+            }
+        }
+    }
     let _ = start_tx.send(());
     println!("Session aktiv mit {peer}: {width}x{height} @ {} fps, Audio: {}", cfg.fps,
         if negotiated_audio { "an (Opus 48kHz)" } else { "aus" });
@@ -1052,13 +1164,22 @@ fn handle_session(
             Ok(Some(msg)) => match msg {
                 ControlMsg::Input { event } => {
                     if let Some(hi) = host_input.as_mut() {
+                        let dims = *input_dims.lock().unwrap();
+                        if dims != (0, 0) && hi.dims() != dims {
+                            hi.set_dims(dims.0, dims.1);
+                        }
                         hi.apply(&event);
                     }
+                }
+                ControlMsg::SetMonitor { index } => {
+                    *pending_monitor.lock().unwrap() = Some(index as usize);
+                    eprintln!("Host: Monitorwechsel angefordert: Index {index}");
                 }
                 ControlMsg::RequestKeyframe => force_key.store(true, Ordering::SeqCst),
                 ControlMsg::Reject { .. }
                 | ControlMsg::Welcome { .. }
                 | ControlMsg::Hello { .. }
+                | ControlMsg::Monitors { .. }
                 | ControlMsg::Cursor { .. } => {}
                 ControlMsg::Feedback {
                     frames_completed,
@@ -1128,10 +1249,12 @@ fn handle_session(
         frames_sent.load(Ordering::Relaxed), audio_sent.load(Ordering::Relaxed),
         host_input.as_ref().map(|hi| hi.pad_updates()).unwrap_or(0));
 
-    // One-time PIN: rotate after every successful session.
-    let new_pin = generate_pin(pin_state);
-    println!("Neue PIN fuer die naechste Verbindung: {new_pin}");
-    println!("  Client  : parsrust client --host {ip}:{port} --pin {new_pin}", ip = local_ip(), port = cfg.listen.rsplit(':').next().unwrap_or("47990"));
+    // One-time PIN: rotate after every successful session (unless disabled).
+    if !pin_state.lock().unwrap().disabled {
+        let new_pin = generate_pin(pin_state);
+        println!("Neue PIN fuer die naechste Verbindung: {new_pin}");
+        println!("  Client  : parsrust client --host {ip}:{port} --pin {new_pin}", ip = local_ip(), port = cfg.listen.rsplit(':').next().unwrap_or("47990"));
+    }
     Ok(())
 }
 
@@ -1291,6 +1414,7 @@ mod tests {
             pin: "123456".to_string(),
             wrong_attempts: 0,
             locked_until: None,
+            disabled: false,
         };
         for _ in 0..4 {
             assert!(matches!(s.check("000000", t0, lockout, "127.0.0.1:1"), PinGate::Wrong));
@@ -1320,6 +1444,7 @@ mod tests {
             pin: "123456".to_string(),
             wrong_attempts: 0,
             locked_until: None,
+            disabled: false,
         };
         for _ in 0..5 {
             assert!(matches!(s.check("000000", t0, D::from_secs(0), "127.0.0.1:1"), PinGate::Wrong));

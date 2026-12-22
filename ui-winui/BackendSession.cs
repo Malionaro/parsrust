@@ -25,6 +25,8 @@ public sealed class BackendSession : IDisposable
     public event Action<uint, int, int, byte[]>? FrameReceived;
     /// Remote cursor state JSON forwarded from host (visible + shape).
     public event Action<bool, string>? CursorReceived;
+    /// Host monitor list JSON ({current, monitors:[...]}) for the viewer switcher.
+    public event Action<string>? MonitorsReceived;
     /// Raised when the pipe/backend goes away (not on intentional Stop()).
     public event Action<string>? SessionEnded;
     /// Backend stdout/stderr lines (diagnostics).
@@ -163,6 +165,11 @@ public sealed class BackendSession : IDisposable
                 string? line;
                 while ((line = await _proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false)) != null)
                 {
+                    if (line.StartsWith("PARSRUST_MONITORS:", StringComparison.Ordinal))
+                    {
+                        MonitorsReceived?.Invoke(line["PARSRUST_MONITORS:".Length..]);
+                        continue;
+                    }
                     if (line.StartsWith("PARSRUST_CURSOR:", StringComparison.Ordinal))
                     {
                         var json = line["PARSRUST_CURSOR:".Length..];

@@ -19,7 +19,9 @@ public sealed partial class MainPage : Page
     private BackendSession? _session;
     private Process? _hostProc;
     private StreamWriter? _hostStdin;
-    private SoftwareBitmapSource? _sbs;
+    private SoftwareBitmapSource? _sbsA;
+    private SoftwareBitmapSource? _sbsB;
+    private bool _frontIsB;
     private int _fw, _fh;
     private bool _inViewer;
     private float _lastNx = -1, _lastNy = -1;
@@ -32,6 +34,7 @@ public sealed partial class MainPage : Page
     private SoftwareBitmapSource? _cursorSbs;
     private Updater.UpdateInfo? _pendingUpdate;
     private string? _downloadedMsi;
+    private bool _applyingMonitors;
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -43,6 +46,7 @@ public sealed partial class MainPage : Page
         public bool RelayEnabled { get; set; }
         public string RelayServer { get; set; } = "";
         public string RelayCode { get; set; } = "";
+        public bool PinRequired { get; set; }
     }
 
     public MainPage()
@@ -70,6 +74,7 @@ public sealed partial class MainPage : Page
                     ToggleRelay.IsOn = s.RelayEnabled;
                     InputRelayServer.Text = s.RelayServer ?? "";
                     InputRelayCode.Text = s.RelayCode ?? "";
+                    TogglePin.IsOn = s.PinRequired;
                 }
             }
         }
@@ -90,6 +95,7 @@ public sealed partial class MainPage : Page
                 RelayEnabled = ToggleRelay.IsOn,
                 RelayServer = InputRelayServer.Text.Trim(),
                 RelayCode = InputRelayCode.Text.Trim(),
+                PinRequired = TogglePin.IsOn,
             };
             File.WriteAllText(SettingsPath, JsonSerializer.Serialize(s));
         }
@@ -133,6 +139,12 @@ public sealed partial class MainPage : Page
         if (!_settingsLoaded) return;
         SaveSettings();
         UpdateRelayHint();
+    }
+
+    private void PinSetting_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsLoaded) return;
+        SaveSettings();
     }
 
     private void RelayText_Changed(object sender, TextChangedEventArgs e)
@@ -371,6 +383,7 @@ public sealed partial class MainPage : Page
             if (!ToggleAudio.IsOn) psi.ArgumentList.Add("--no-audio");
             if (!ToggleProtoV2.IsOn) psi.ArgumentList.Add("--no-proto-v2");
             if (ToggleAutoAccept.IsOn) psi.ArgumentList.Add("--auto-accept");
+            if (!TogglePin.IsOn) psi.ArgumentList.Add("--no-pin");
             if (CmbMonitor.SelectedItem is ComboBoxItem sel &&
                 sel.Tag is string tag && int.TryParse(tag, out var monitorIndex))
             {
@@ -476,7 +489,7 @@ public sealed partial class MainPage : Page
     private void ParseHostLine(string line)
     {
         var t = line.Trim();
-        if (t.Contains("--pin ") && t.Contains("--host "))
+        if (t.Contains("--host "))
         {
             var parts = t.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i + 1 < parts.Length; i++)
@@ -626,6 +639,7 @@ public sealed partial class MainPage : Page
             _session = new BackendSession();
             _session.FrameReceived += OnFrameReceived;
             _session.CursorReceived += OnCursorReceived;
+            _session.MonitorsReceived += OnMonitorsReceived;
             _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
                 DispatcherQueue.TryEnqueue(() => DisconnectUi(reason));
@@ -650,7 +664,9 @@ public sealed partial class MainPage : Page
     private void ShowViewer(string host)
     {
         _inViewer = true;
-        _sbs = null;
+        _sbsA = null;
+        _sbsB = null;
+        _frontIsB = false;
         _fw = _fh = 0;
         _lastNx = _lastNy = -1;
         _remoteCursorVisible = true;
@@ -670,13 +686,16 @@ public sealed partial class MainPage : Page
         _session?.Stop();
         _session?.Dispose();
         _session = null;
-        _sbs = null;
+        _sbsA = null;
+        _sbsB = null;
+        _frontIsB = false;
         _cursorSbs = null;
         _hasCustomCursor = false;
         _cursorInsideViewer = false;
         RemoteCursorImage.Source = null;
         RemoteCursorImage.Visibility = Visibility.Collapsed;
         FallbackCursor.Visibility = Visibility.Collapsed;
+        CmbViewerMonitor.Items.Clear();
         VideoImage.Source = null;
         _inViewer = false;
         ViewerGrid.Visibility = Visibility.Collapsed;
@@ -786,14 +805,28 @@ public sealed partial class MainPage : Page
                 detached = writer.DetachBuffer();
             }
             bitmap = SoftwareBitmap.CreateCopyFromBuffer(detached, BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Ignore);
-            if (_sbs == null || _fw != w || _fh != h)
+            // Double-buffered sources: fill the offscreen source, then swap
+            // it in — SetBitmapAsync on the visible source flashes black.
+            SoftwareBitmapSource target;
+            if (_sbsA == null)
             {
-                _sbs = new SoftwareBitmapSource();
-                VideoImage.Source = _sbs;
-                _fw = w;
-                _fh = h;
+                _sbsA = new SoftwareBitmapSource();
+                target = _sbsA;
             }
-            await _sbs.SetBitmapAsync(bitmap);
+            else if (_sbsB == null)
+            {
+                _sbsB = new SoftwareBitmapSource();
+                target = _sbsB;
+            }
+            else
+            {
+                target = _frontIsB ? _sbsA : _sbsB;
+            }
+            await target.SetBitmapAsync(bitmap);
+            VideoImage.Source = target;
+            _frontIsB = ReferenceEquals(target, _sbsB);
+            _fw = w;
+            _fh = h;
             TxtViewerStatus.Text = $"{w}×{h}";
         }
         catch (Exception ex)
@@ -885,6 +918,65 @@ public sealed partial class MainPage : Page
     }
 
     private static bool _loggedCursor;
+
+    private void OnMonitorsReceived(string json)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                var current = root.TryGetProperty("current", out var c) ? c.GetInt32() : 0;
+                if (!root.TryGetProperty("monitors", out var monitors)) return;
+                _applyingMonitors = true;
+                try
+                {
+                    CmbViewerMonitor.Items.Clear();
+                    var selected = -1;
+                    var idx = 0;
+                    foreach (var m in monitors.EnumerateArray())
+                    {
+                        var mi = m.TryGetProperty("index", out var i) ? i.GetInt32() : idx;
+                        var name = m.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                        var w = m.TryGetProperty("width", out var wp) ? wp.GetInt32() : 0;
+                        var h = m.TryGetProperty("height", out var hp) ? hp.GetInt32() : 0;
+                        var primary = m.TryGetProperty("primary", out var p) && p.GetBoolean();
+                        CmbViewerMonitor.Items.Add(new ComboBoxItem
+                        {
+                            Content = $"Monitor {mi + 1}: {name} ({w}×{h})" + (primary ? " • primär" : ""),
+                            Tag = mi.ToString(),
+                        });
+                        if (mi == current) selected = idx;
+                        idx++;
+                    }
+                    if (selected >= 0) CmbViewerMonitor.SelectedIndex = selected;
+                    else if (CmbViewerMonitor.Items.Count > 0) CmbViewerMonitor.SelectedIndex = 0;
+                    AppendLog($"[ui] Monitore vom Host erhalten: {idx} (aktuell {current})");
+                }
+                finally
+                {
+                    _applyingMonitors = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[ui] Monitors-Parse fehlgeschlagen: {ex.Message}");
+            }
+        });
+    }
+
+    private void CmbViewerMonitor_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_applyingMonitors || !_inViewer) return;
+        if (CmbViewerMonitor.SelectedItem is ComboBoxItem sel &&
+            sel.Tag is string tag && int.TryParse(tag, out var idx))
+        {
+            _session?.SendInput(FormattableString.Invariant(
+                $"{{\"kind\":\"set_monitor\",\"index\":{idx}}}"));
+            AppendLog($"[ui] Monitorwechsel angefordert: Index {idx}");
+        }
+    }
 
     private void OnCursorReceived(bool visible, string shapeJson)
     {

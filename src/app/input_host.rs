@@ -44,6 +44,17 @@ impl HostInput {
         self.pad_sink.as_ref().map(|s| s.update_count()).unwrap_or(0)
     }
 
+    /// Current absolute-input space (remote monitor size in pixels).
+    pub fn dims(&self) -> (u32, u32) {
+        (self.screen_w.max(0) as u32, self.screen_h.max(0) as u32)
+    }
+
+    /// Update the absolute-input space (after a mid-session monitor switch).
+    pub fn set_dims(&mut self, w: u32, h: u32) {
+        self.screen_w = w as i32;
+        self.screen_h = h as i32;
+    }
+
     pub fn apply(&mut self, ev: &InputEvent) {
         match *ev {
             InputEvent::MouseMove { x, y } => self.move_to(x, y),

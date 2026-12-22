@@ -87,6 +87,25 @@ pub enum ControlMsg {
         visible: bool,
         shape: CursorShape,
     },
+    /// Host -> client: monitors available for capture + currently streamed index.
+    Monitors {
+        current: u32,
+        monitors: Vec<MonitorSpec>,
+    },
+    /// Client -> host: switch the capture monitor mid-session.
+    SetMonitor {
+        index: u32,
+    },
+}
+
+/// One capturable display as advertised by the host (`Monitors`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorSpec {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
 }
 
 /// Cursor appearance from the host (DXGI frames carry no cursor).

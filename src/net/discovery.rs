@@ -88,8 +88,123 @@ pub fn register(port: u16) -> Result<ServiceDaemon> {
     Ok(daemon)
 }
 
-/// Browse for ParsRust hosts for up to `timeout`, deduplicated by address.
+/// UDP discovery port (broadcast probes; mDNS does not cross routed
+/// subnets such as VPN tunnels, these probes do).
+pub const DISCOVERY_UDP_PORT: u16 = 47991;
+const DISCOVERY_MAGIC: &[u8] = b"PARSRUST_DISCOVER_V1";
+const DISCOVERY_REPLY_PREFIX: &str = "PARSRUST_HOST_V1";
+
+/// Host side: answer UDP discovery probes with
+/// `PARSRUST_HOST_V1 <tcp-port> <hostname>` (no secrets/PIN in the reply).
+/// Runs until the process exits; bind failures just disable this channel.
+pub fn spawn_udp_responder(tcp_port: u16) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let sock = match std::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_UDP_PORT)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("UDP-Discovery: Bind :{DISCOVERY_UDP_PORT} fehlgeschlagen ({e})");
+                return;
+            }
+        };
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if buf[..n].starts_with(DISCOVERY_MAGIC) {
+                let reply = format!(
+                    "{DISCOVERY_REPLY_PREFIX} {tcp_port} {}",
+                    computer_hostname()
+                );
+                let _ = sock.send_to(reply.as_bytes(), src);
+            }
+        }
+    })
+}
+
+fn broadcast_addrs() -> Vec<SocketAddr> {
+    use std::collections::HashSet;
+    let mut ips: HashSet<std::net::IpAddr> = HashSet::new();
+    ips.insert(std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST));
+    if let Ok(list) = local_ip_address::list_afinet_netifas() {
+        for (_, ip) in list {
+            let std::net::IpAddr::V4(v4) = ip else { continue };
+            let o = v4.octets();
+            // /24, /16 and /8 broadcast forms cover most LAN/VPN subnets
+            // without needing each interface's netmask.
+            ips.insert(std::net::IpAddr::V4(std::net::Ipv4Addr::new(o[0], o[1], o[2], 255)));
+            ips.insert(std::net::IpAddr::V4(std::net::Ipv4Addr::new(o[0], o[1], 255, 255)));
+            ips.insert(std::net::IpAddr::V4(std::net::Ipv4Addr::new(o[0], 255, 255, 255)));
+        }
+    }
+    ips.into_iter()
+        .map(|ip| SocketAddr::new(ip, DISCOVERY_UDP_PORT))
+        .collect()
+}
+
+fn udp_probe_collect(timeout: Duration) -> Vec<DiscoveredHost> {
+    use std::collections::HashMap;
+    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    sock.set_broadcast(true).ok();
+    sock.set_read_timeout(Some(Duration::from_millis(300))).ok();
+    let targets = broadcast_addrs();
+    let deadline = Instant::now() + timeout;
+    let mut found: HashMap<SocketAddr, DiscoveredHost> = HashMap::new();
+    let mut buf = [0u8; 512];
+    let mut round = 0;
+    while Instant::now() < deadline {
+        if round < 4 {
+            for t in &targets {
+                let _ = sock.send_to(DISCOVERY_MAGIC, t);
+            }
+            round += 1;
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let Some(rest) = text.trim().strip_prefix(DISCOVERY_REPLY_PREFIX) else {
+                    continue;
+                };
+                let mut parts = rest.splitn(2, ' ');
+                let Ok(port) = parts.next().unwrap_or("").trim().parse::<u16>() else {
+                    continue;
+                };
+                let name = format!("ParsRust-{}", parts.next().unwrap_or("").trim());
+                let addr = SocketAddr::new(src.ip(), port);
+                found
+                    .entry(addr)
+                    .or_insert_with(|| DiscoveredHost {
+                        instance: name,
+                        addr,
+                        addrs: vec![addr],
+                    });
+            }
+            Err(_) => continue,
+        }
+    }
+    found.into_values().collect()
+}
+
+/// Browse for ParsRust hosts (mDNS + UDP broadcast probes, the latter
+/// also across routed VPN subnets) for up to `timeout`.
 pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredHost>> {
+    let udp_thread = std::thread::spawn(move || udp_probe_collect(timeout));
+    let mut found = discover_mdns(timeout)?;
+    if let Ok(udp_found) = udp_thread.join() {
+        for h in udp_found {
+            if !found.iter().any(|f| f.addr == h.addr) {
+                found.push(h);
+            }
+        }
+        found.sort_by_key(|h| ip_rank(h.addr.ip()));
+    }
+    Ok(found)
+}
+
+/// Browse via mDNS only (merged by `discover`).
+fn discover_mdns(timeout: Duration) -> Result<Vec<DiscoveredHost>> {
     let daemon = ServiceDaemon::new().map_err(|e| anyhow::anyhow!("mdns daemon: {e}"))?;
     let receiver = daemon
         .browse(SERVICE_TYPE)

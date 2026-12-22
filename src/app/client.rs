@@ -197,7 +197,13 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
             }
         }
     }
-    let pin = if cfg.pin.trim().is_empty() { prompt_pin() } else { cfg.pin.clone() };
+    // External UIs (WinUI) own stdin for input events — never block on a
+    // console PIN prompt there (empty PIN is valid with --no-pin hosts).
+    let pin = if cfg.pin.trim().is_empty() && !cfg.input_stdin {
+        prompt_pin()
+    } else {
+        cfg.pin.clone()
+    };
     let pin_for_launch = pin.clone(); // Hello below moves `pin`
     let host_target: String = if let Some((r, c, _)) = &relay_cfg {
         println!("Relay: verbinde ueber {r} (Code {c})");
@@ -364,6 +370,19 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                 if trimmed.is_empty() {
                     continue;
                 }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if v.get("kind").and_then(|k| k.as_str()) == Some("set_monitor") {
+                        if let Some(idx) = v.get("index").and_then(|i| i.as_u64()) {
+                            if let Ok(mut w) = writer_in.lock() {
+                                let _ = write_msg(
+                                    &mut *w,
+                                    &ControlMsg::SetMonitor { index: idx as u32 },
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if let Ok(event) = serde_json::from_str::<crate::protocol::InputEvent>(trimmed) {
                     if let Ok(mut w) = writer_in.lock() {
                         let _ = write_msg(&mut *w, &ControlMsg::Input { event });
@@ -400,6 +419,17 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                             }
                         } else if let Some(p) = &proxy2 {
                             let _ = p.send_event(UserEvent::Cursor { visible, shape });
+                        }
+                    }
+                    Ok(Some(ControlMsg::Monitors { current, monitors })) => {
+                        if external_ui {
+                            if let Ok(json) = serde_json::to_string(
+                                &serde_json::json!({"current": current, "monitors": monitors}),
+                            ) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_MONITORS:{json}");
+                                let _ = out.flush();
+                            }
                         }
                     }
                     Ok(Some(_)) => {}
