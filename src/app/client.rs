@@ -5,10 +5,12 @@ use crate::codec::VideoDecoder;
 use crate::display::{self, ClientStats, UserEvent};
 use crate::host::bind_udp;
 use crate::protocol::{
-    write_msg, AudioPacket, ControlMsg, MsgReader, VideoPacket, AUDIO_MAGIC, DEFAULT_PORT,
+    b64_decode, received_files_dir, sanitize_received_file_name, write_msg, AudioPacket,
+    ControlMsg, MsgReader, VideoPacket, AUDIO_MAGIC, DEFAULT_PORT,
 };
 use crate::protocol::Reassembler;
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -53,6 +55,8 @@ pub struct ClientConfig {
     pub frame_pipe: Option<String>,
     /// Read input events as JSON lines (wire `InputEvent` format) from stdin.
     pub input_stdin: bool,
+    /// Capture the local microphone and forward it to the host (--mic).
+    pub mic: bool,
     /// Optional relay server address (e.g. "relay.example.com:47998").
     pub relay: Option<String>,
     /// Numeric relay pairing code (e.g. "424242") used together with `relay`.
@@ -419,6 +423,56 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                             }
                         }
                         continue;
+                    } else if v.get("kind").and_then(|k| k.as_str()) == Some("file_begin") {
+                        let id = v.get("id").and_then(|x| x.as_str());
+                        let name = v.get("name").and_then(|x| x.as_str());
+                        let size = v.get("size").and_then(|x| x.as_u64());
+                        if let (Some(id), Some(name), Some(size)) = (id, name, size) {
+                            if let Ok(mut w) = writer_in.lock() {
+                                let _ = write_msg(
+                                    &mut *w,
+                                    &ControlMsg::FileBegin {
+                                        id: id.to_string(),
+                                        name: name.to_string(),
+                                        size,
+                                        from_client: true,
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    } else if v.get("kind").and_then(|k| k.as_str()) == Some("file_chunk") {
+                        let id = v.get("id").and_then(|x| x.as_str());
+                        let data_b64 = v.get("data_b64").and_then(|x| x.as_str());
+                        if let (Some(id), Some(data_b64)) = (id, data_b64) {
+                            // A JSON line over ~64 KiB would be rejected by the
+                            // peer's MsgReader and kill the control channel —
+                            // senders must chunk (32 KiB raw is the norm).
+                            if data_b64.len() > 60_000 {
+                                eprintln!("Client: Datei-Chunk zu gross id={id} b64-Laenge {} uebersprungen", data_b64.len());
+                            } else if let Ok(mut w) = writer_in.lock() {
+                                let _ = write_msg(
+                                    &mut *w,
+                                    &ControlMsg::FileChunk {
+                                        id: id.to_string(),
+                                        data_b64: data_b64.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    } else if v.get("kind").and_then(|k| k.as_str()) == Some("file_end") {
+                        if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                            if let Ok(mut w) = writer_in.lock() {
+                                let _ = write_msg(
+                                    &mut *w,
+                                    &ControlMsg::FileEnd {
+                                        id: id.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                        continue;
                     }
                 }
                 if let Ok(event) = serde_json::from_str::<crate::protocol::InputEvent>(trimmed) {
@@ -439,6 +493,10 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
         let proxy2 = proxy.clone();
         let external_ui = cfg.frame_pipe.is_some();
         std::thread::spawn(move || {
+            // GUI-mode incoming files (host -> client): id -> (file, bytes written).
+            // In external-UI mode nothing is saved here; PARSRUST_FILE stdout
+            // lines hand the stream to the front-end instead.
+            let mut incoming_files: HashMap<String, (std::fs::File, u64)> = HashMap::new();
             loop {
                 match reader.read_msg_result() {
                     Ok(Some(ControlMsg::Stats {
@@ -498,6 +556,92 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                             crate::media::clipboard::set_text(&text);
                         }
                     }
+                    Ok(Some(ControlMsg::FileBegin { id, name, size, from_client: _ })) => {
+                        if external_ui {
+                            if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                                "kind": "begin", "id": id, "name": name, "size": size,
+                            })) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_FILE:{json}");
+                                let _ = out.flush();
+                            }
+                        } else {
+                            match sanitize_received_file_name(&name) {
+                                Some(file_name) => {
+                                    let dir = received_files_dir();
+                                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                                        eprintln!("Client: Datei-Empfang abgelehnt id={id} Ordner {} nicht anlegbar: {e}", dir.display());
+                                    } else {
+                                        let path = dir.join(&file_name);
+                                        match std::fs::File::create(&path) {
+                                            Ok(file) => {
+                                                incoming_files.insert(id.clone(), (file, 0));
+                                                eprintln!("Client: Datei-Empfang gestartet id={id} name={} size={size} path={}", file_name.to_string_lossy(), path.display());
+                                            }
+                                            Err(e) => {
+                                                eprintln!("Client: Datei-Empfang abgelehnt id={id} {} nicht anlegbar: {e}", path.display());
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    eprintln!("Client: Datei-Empfang abgelehnt id={id} ungueltiger Dateiname {name:?}");
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(ControlMsg::FileChunk { id, data_b64 })) => {
+                        if external_ui {
+                            if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                                "kind": "chunk", "id": id, "data_b64": data_b64,
+                            })) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_FILE:{json}");
+                                let _ = out.flush();
+                            }
+                        } else {
+                            match incoming_files.get_mut(&id) {
+                                Some((file, count)) => match b64_decode(&data_b64) {
+                                    Ok(bytes) if bytes.len() <= 64 * 1024 => {
+                                        match file.write_all(&bytes) {
+                                            Ok(()) => *count += bytes.len() as u64,
+                                            Err(e) => eprintln!("Client: Datei-Schreiben fehlgeschlagen id={id}: {e}"),
+                                        }
+                                    }
+                                    Ok(bytes) => {
+                                        eprintln!("Client: Datei-Chunk zu gross id={id} bytes={} uebersprungen", bytes.len());
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Client: Datei-Chunk ungueltig id={id} fehler={e}");
+                                    }
+                                },
+                                None => {
+                                    eprintln!("Client: Datei-Chunk ohne Begin id={id} verworfen");
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(ControlMsg::FileEnd { id })) => {
+                        if external_ui {
+                            if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                                "kind": "end", "id": id,
+                            })) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "PARSRUST_FILE:{json}");
+                                let _ = out.flush();
+                            }
+                        } else {
+                            match incoming_files.remove(&id) {
+                                Some((mut file, count)) => {
+                                    let _ = file.flush();
+                                    eprintln!("Client: Datei empfangen id={id} bytes={count}");
+                                }
+                                None => {
+                                    eprintln!("Client: Datei-Ende ohne Begin id={id} verworfen");
+                                }
+                            }
+                        }
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break, // clean EOF
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -518,6 +662,55 @@ pub fn run_client(mut cfg: ClientConfig) -> Result<()> {
                 eprintln!("Verbindung zum Host getrennt.");
                 if let Some(p) = proxy2 {
                     let _ = p.send_event(UserEvent::Disconnected);
+                }
+            }
+        });
+    }
+
+    // Microphone passthrough (--mic): WASAPI capture -> Opus -> MicAudio
+    // messages to the host (played there). No device = clean disable.
+    if cfg.mic {
+        let stop_m = stop.clone();
+        let writer_m = writer.clone();
+        std::thread::spawn(move || {
+            let mut mic = match crate::media::mic::MicSource::new() {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Mikrofon deaktiviert: {e:#}");
+                    return;
+                }
+            };
+            let mut encoder = match crate::audio::OpusAudioEncoder::new() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Mikrofon deaktiviert (Opus-Encoder): {e:#}");
+                    return;
+                }
+            };
+            eprintln!(
+                "Mikrofon aktiv ({} Hz, {} Kanäle)",
+                mic.sample_rate(),
+                mic.channels()
+            );
+            while !stop_m.load(Ordering::SeqCst) {
+                match mic.next_f32_frame() {
+                    Ok(Some(samples)) => {
+                        if let Ok(payload) = encoder.encode(&samples) {
+                            if !payload.is_empty() && payload.len() <= 1200 {
+                                let msg = ControlMsg::MicAudio {
+                                    data_b64: crate::protocol::b64_encode(&payload),
+                                };
+                                if let Ok(mut w) = writer_m.lock() {
+                                    let _ = write_msg(&mut *w, &msg);
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => {
+                        eprintln!("Mikrofon-Fehler (deaktiviert): {e:#}");
+                        break;
+                    }
                 }
             }
         });

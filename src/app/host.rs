@@ -8,9 +8,11 @@ use crate::codec::VideoEncoder;
 use crate::input_host::HostInput;
 use crate::net::crypto::ControlStream;
 use crate::protocol::{
-    fragment, write_msg, ControlMsg, MsgReader, DEFAULT_PORT,
+    b64_decode, b64_encode, fragment, received_files_dir, sanitize_received_file_name, write_msg,
+    ControlMsg, MsgReader, DEFAULT_PORT,
 };
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,6 +54,8 @@ pub struct HostConfig {
     pub relay_code: Option<String>,
     /// PIN check disabled (--no-pin; only for trusted networks).
     pub no_pin: bool,
+    /// Capture all monitors simultaneously, tiled side by side (--all-monitors).
+    pub all_monitors: bool,
 }
 
 struct PinState {
@@ -481,6 +485,8 @@ enum Source {
     #[cfg(windows)]
     Scrap(ScrapScreenSource),
     Test(TestPatternSource),
+    /// All monitors tiled side by side into one canvas (xcap only).
+    Composite(crate::capture::CompositeSource),
 }
 
 impl FrameSource for Source {
@@ -490,6 +496,7 @@ impl FrameSource for Source {
             #[cfg(windows)]
             Source::Scrap(s) => s.next_frame(force_keyframe),
             Source::Test(s) => s.next_frame(force_keyframe),
+            Source::Composite(s) => s.next_frame(force_keyframe),
         }
     }
     fn width(&self) -> u32 {
@@ -498,6 +505,7 @@ impl FrameSource for Source {
             #[cfg(windows)]
             Source::Scrap(s) => s.width(),
             Source::Test(s) => s.width(),
+            Source::Composite(s) => s.width(),
         }
     }
     fn height(&self) -> u32 {
@@ -506,6 +514,7 @@ impl FrameSource for Source {
             #[cfg(windows)]
             Source::Scrap(s) => s.height(),
             Source::Test(s) => s.height(),
+            Source::Composite(s) => s.height(),
         }
     }
 }
@@ -517,11 +526,18 @@ fn make_source(
     max_width: u32,
     capture: &str,
     monitor_index: Option<usize>,
+    all_monitors: bool,
 ) -> Result<(Source, u32, u32, u32, u32)> {
     if test_pattern {
         let s = TestPatternSource::new(1280, 720);
         let (w, h) = (even(s.width()), even(s.height()));
         return Ok((Source::Test(s), w, h, w, h));
+    }
+    if all_monitors {
+        let s = crate::capture::CompositeSource::new_all_monitors(max_width)?;
+        let (w, h) = (even(s.width()), even(s.height()));
+        let (iw, ih) = (s.real_width(), s.real_height());
+        return Ok((Source::Composite(s), w, h, iw, ih));
     }
     fn screen_source(max_width: u32, monitor_index: Option<usize>) -> Result<(Source, u32, u32, u32, u32)> {
         let s = ScreenSource::with_monitor(max_width, monitor_index)?;
@@ -736,6 +752,7 @@ fn handle_session(
     let test_pattern = cfg.test_pattern;
     let max_width = cfg.max_width;
     let monitor_index = cfg.monitor_index;
+    let all_monitors = cfg.all_monitors;
     let capture_backend = cfg.capture.clone();
     let encoder_pref = cfg.encoder.clone();
 
@@ -780,7 +797,7 @@ fn handle_session(
         let bitrate = (cfg.bitrate_mbps * 1_000_000).max(100_000);
         let fps = cfg.fps.max(1);
         std::thread::spawn(move || {
-            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width, &capture_backend, monitor_index) {
+            let (mut source, enc_w, enc_h, _iw, _ih) = match make_source(test_pattern, max_width, &capture_backend, monitor_index, all_monitors) {
                 Ok(x) => x,
                 Err(e) => {
                     let _ = dims_tx.send(Err(format!("{e:#}")));
@@ -811,10 +828,10 @@ fn handle_session(
                 // Mid-session monitor switch (client SetMonitor): rebuild
                 // the capture source; the encoder rebuilds itself on the
                 // dimension change (next encode sees new frame size).
-                if !test_pattern {
+                if !test_pattern && !all_monitors {
                     if let Some(idx) = pending_s.lock().unwrap().take() {
                         if current_monitor != Some(idx) {
-                            match make_source(false, max_width, &capture_backend, Some(idx)) {
+                            match make_source(false, max_width, &capture_backend, Some(idx), false) {
                                 Ok((s, w2, h2, iw2, ih2)) => {
                                     source = s;
                                     current_monitor = Some(idx);
@@ -1037,6 +1054,121 @@ fn handle_session(
     println!("Session aktiv mit {peer}: {width}x{height} @ {} fps, Audio: {}", cfg.fps,
         if negotiated_audio { "an (Opus 48kHz)" } else { "aus" });
 
+    // File sending (operator stdin commands): only in --auto-accept mode,
+    // where stdin is otherwise unused (the approval prompt reads it).
+    // A line "send <path>" (path may be quoted) streams the file to the
+    // client as FileBegin/FileChunk(32 KiB raw, base64)/FileEnd.
+    if cfg.auto_accept {
+        let writer_send = writer.clone();
+        let stop_send = stop.clone();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix("send ") else {
+                    continue;
+                };
+                if stop_send.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut path_str = rest.trim();
+                if path_str.len() >= 2
+                    && ((path_str.starts_with('"') && path_str.ends_with('"'))
+                        || (path_str.starts_with('\'') && path_str.ends_with('\'')))
+                {
+                    path_str = &path_str[1..path_str.len() - 1];
+                }
+                let path = std::path::Path::new(path_str.trim());
+                let meta = match std::fs::metadata(path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("Host: Datei-Senden abgebrochen, {} nicht lesbar: {e}", path.display());
+                        continue;
+                    }
+                };
+                if !meta.is_file() {
+                    eprintln!("Host: Datei-Senden abgebrochen, {} ist keine Datei", path.display());
+                    continue;
+                }
+                let name = match path.file_name() {
+                    Some(n) => n.to_string_lossy().into_owned(),
+                    None => {
+                        eprintln!("Host: Datei-Senden abgebrochen, kein Dateiname in {}", path.display());
+                        continue;
+                    }
+                };
+                let size = meta.len();
+                let mut file = match std::fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("Host: Datei {} nicht oeffenbar: {e}", path.display());
+                        continue;
+                    }
+                };
+                let id: String = os_random_bytes::<8>()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                eprintln!("Host: sende Datei {} ({} Bytes, id={id})", path.display(), size);
+                let send_msg = |writer: &Arc<Mutex<ControlStream>>, msg: &ControlMsg| -> bool {
+                    match writer.lock() {
+                        Ok(mut w) => write_msg(&mut *w, msg).is_ok(),
+                        Err(_) => false,
+                    }
+                };
+                if !send_msg(
+                    &writer_send,
+                    &ControlMsg::FileBegin {
+                        id: id.clone(),
+                        name: name.clone(),
+                        size,
+                        from_client: false,
+                    },
+                ) {
+                    eprintln!("Host: Datei-Senden fehlgeschlagen (FileBegin, id={id})");
+                    continue;
+                }
+                let mut buf = vec![0u8; 32 * 1024];
+                let mut total: u64 = 0;
+                let mut ok = true;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n as u64;
+                            let data_b64 = b64_encode(&buf[..n]);
+                            if !send_msg(
+                                &writer_send,
+                                &ControlMsg::FileChunk {
+                                    id: id.clone(),
+                                    data_b64,
+                                },
+                            ) {
+                                eprintln!("Host: Datei-Senden fehlgeschlagen (Chunk, id={id})");
+                                ok = false;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Host: Datei-Lesefehler {}: {e}", path.display());
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && send_msg(&writer_send, &ControlMsg::FileEnd { id: id.clone() }) {
+                    eprintln!("Host: Datei gesendet {} ({} Bytes, id={id})", name, total);
+                } else if ok {
+                    eprintln!("Host: Datei-Senden fehlgeschlagen (FileEnd, id={id})");
+                }
+            }
+        });
+    }
+
     // Audio thread: capture source -> Opus -> UDP packets on the same socket
     // address the client already uses for video (demuxed by "PSA1" magic).
     let audio_sent = Arc::new(AtomicU64::new(0));
@@ -1193,6 +1325,13 @@ fn handle_session(
         })
     };
 
+    // Microphone playback (client mic -> host speakers): queue + decoder
+    // fed by MicAudio messages in the reader loop below.
+    let mic_queue = crate::audio::new_queue();
+    let _mic_playback = crate::audio::spawn_playback(mic_queue.clone(), stop.clone());
+    let mic_packets = Arc::new(AtomicU64::new(0));
+    let mut mic_decoder: Option<crate::audio::OpusAudioDecoder> = None;
+
     // Input thread (this thread): TCP reader -> enigo.
     let mut host_input = HostInput::new(input_w.max(width), input_h.max(height)).ok();
     if cfg.gamepad {
@@ -1212,6 +1351,8 @@ fn handle_session(
     let initial_bps = (cfg.bitrate_mbps * 1_000_000).max(100_000);
     let mut bitrate_controller = BitrateController::new(initial_bps, initial_bps);
     let mut prev_fb = (0u64, 0u64, 0u64); // completed, dropped, decode_errors
+    // Incoming file transfers (client -> host): id -> (file, bytes written).
+    let mut incoming_files: HashMap<String, (std::fs::File, u64)> = HashMap::new();
     loop {
         match reader.read_msg_result() {
             Ok(Some(msg)) => match msg {
@@ -1224,6 +1365,27 @@ fn handle_session(
                         hi.apply(&event);
                     }
                 }
+                ControlMsg::MicAudio { data_b64 } => {
+                    mic_packets.fetch_add(1, Ordering::Relaxed);
+                    if data_b64.len() <= 4096 {
+                        if let Ok(payload) = crate::protocol::b64_decode(&data_b64) {
+                            if mic_decoder.is_none() {
+                                mic_decoder = crate::audio::OpusAudioDecoder::new().ok();
+                            }
+                            if let Some(dec) = mic_decoder.as_mut() {
+                                if let Some(samples) = dec.decode(&payload) {
+                                    let mut q = mic_queue.lock().unwrap();
+                                    q.extend(samples);
+                                    let cap = crate::audio::FRAME_F32_LEN * 100;
+                                    if q.len() > cap {
+                                        let excess = q.len() - cap;
+                                        q.drain(..excess);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 ControlMsg::Clipboard { text } => {
                     if text.len() <= 262_144 {
                         *clip_last.lock().unwrap() = text.clone();
@@ -1232,6 +1394,62 @@ fn handle_session(
                                 "Host: Zwischenablage vom Client uebernommen ({} Zeichen)",
                                 text.chars().count()
                             );
+                        }
+                    }
+                }
+                ControlMsg::FileBegin { id, name, size, from_client: _ } => {
+                    match sanitize_received_file_name(&name) {
+                        Some(file_name) => {
+                            let dir = received_files_dir();
+                            if let Err(e) = std::fs::create_dir_all(&dir) {
+                                eprintln!("Host: Datei-Empfang abgelehnt id={id} Ordner {} nicht anlegbar: {e}", dir.display());
+                            } else {
+                                let path = dir.join(&file_name);
+                                match std::fs::File::create(&path) {
+                                    Ok(file) => {
+                                        incoming_files.insert(id.clone(), (file, 0));
+                                        eprintln!("Host: Datei-Empfang gestartet id={id} name={} size={size} path={}", file_name.to_string_lossy(), path.display());
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Host: Datei-Empfang abgelehnt id={id} {} nicht anlegbar: {e}", path.display());
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            eprintln!("Host: Datei-Empfang abgelehnt id={id} ungueltiger Dateiname {name:?}");
+                        }
+                    }
+                }
+                ControlMsg::FileChunk { id, data_b64 } => {
+                    match incoming_files.get_mut(&id) {
+                        Some((file, count)) => match b64_decode(&data_b64) {
+                            Ok(bytes) if bytes.len() <= 64 * 1024 => {
+                                match file.write_all(&bytes) {
+                                    Ok(()) => *count += bytes.len() as u64,
+                                    Err(e) => eprintln!("Host: Datei-Schreiben fehlgeschlagen id={id}: {e}"),
+                                }
+                            }
+                            Ok(bytes) => {
+                                eprintln!("Host: Datei-Chunk zu gross id={id} bytes={} uebersprungen", bytes.len());
+                            }
+                            Err(e) => {
+                                eprintln!("Host: Datei-Chunk ungueltig id={id} fehler={e}");
+                            }
+                        },
+                        None => {
+                            eprintln!("Host: Datei-Chunk ohne Begin id={id} verworfen");
+                        }
+                    }
+                }
+                ControlMsg::FileEnd { id } => {
+                    match incoming_files.remove(&id) {
+                        Some((mut file, count)) => {
+                            let _ = file.flush();
+                            eprintln!("Host: Datei empfangen id={id} bytes={count}");
+                        }
+                        None => {
+                            eprintln!("Host: Datei-Ende ohne Begin id={id} verworfen");
                         }
                     }
                 }
@@ -1310,9 +1528,10 @@ fn handle_session(
         let _ = h.join();
     }
     let _ = clip_handle.join();
-    println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete, {} Gamepad-Updates).",
+    println!("Session mit {peer} beendet ({} Frames gesendet, {} Audio-Pakete, {} Gamepad-Updates, {} Mikrofon-Pakete).",
         frames_sent.load(Ordering::Relaxed), audio_sent.load(Ordering::Relaxed),
-        host_input.as_ref().map(|hi| hi.pad_updates()).unwrap_or(0));
+        host_input.as_ref().map(|hi| hi.pad_updates()).unwrap_or(0),
+        mic_packets.load(Ordering::Relaxed));
 
     // One-time PIN: rotate after every successful session (unless disabled).
     if !pin_state.lock().unwrap().disabled {

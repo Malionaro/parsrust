@@ -215,6 +215,163 @@ impl FrameSource for ScreenSource {
     }
 }
 
+/// Pure side-by-side ("video wall") layout for tiles of differing heights:
+/// total width is the sum of tile widths, total height the tallest tile
+/// height (0 for empty input), and each tile is vertically centered
+/// (`y = (max_h - h) / 2`, integer division). Offsets are returned in
+/// input order.
+pub fn tile_layout(dims: &[(u32, u32)]) -> (u32, u32, Vec<(u32, u32)>) {
+    let total_width: u32 = dims.iter().map(|d| d.0).sum();
+    let total_height: u32 = dims.iter().map(|d| d.1).max().unwrap_or(0);
+    let mut offsets = Vec::with_capacity(dims.len());
+    let mut x: u32 = 0;
+    for &(w, h) in dims {
+        offsets.push((x, (total_height - h) / 2));
+        x += w;
+    }
+    (total_width, total_height, offsets)
+}
+
+/// All monitors captured simultaneously (one `ScreenSource` per monitor)
+/// and composited side-by-side into a single canvas frame. Tiles are
+/// placed by their *encode* dimensions (what `width()`/`height()` report
+/// and what frames contain); `real_width`/`real_height` mirror each
+/// monitor's native size summed/maxed the same way `tile_layout`
+/// combines them, so they describe the native input space.
+#[allow(dead_code)]
+pub struct CompositeSource {
+    sources: Vec<ScreenSource>,
+    width: u32,
+    height: u32,
+    real_width: u32,
+    real_height: u32,
+    offsets: Vec<(u32, u32)>,
+}
+
+impl CompositeSource {
+    /// Build one `ScreenSource` per enumerated monitor (`max_width` 0 =
+    /// native per monitor). Monitors that fail to open are skipped (with
+    /// an `eprintln!` naming index and error); errors only if *no*
+    /// monitor could be captured.
+    #[allow(dead_code)]
+    pub fn new_all_monitors(max_width: u32) -> Result<Self> {
+        let monitors = list_monitors();
+        let mut sources: Vec<ScreenSource> = Vec::new();
+        for info in &monitors {
+            match ScreenSource::with_monitor(max_width, Some(info.index)) {
+                Ok(source) => sources.push(source),
+                Err(e) => {
+                    eprintln!(
+                        "CompositeSource: skipping monitor {} ({:?}): {e:#}",
+                        info.index, info.name
+                    );
+                }
+            }
+        }
+        if sources.is_empty() {
+            return Err(anyhow::anyhow!(
+                "CompositeSource: no monitor could be captured ({} enumerated)",
+                monitors.len()
+            ));
+        }
+        let enc_dims: Vec<(u32, u32)> = sources
+            .iter()
+            .map(|s| {
+                (
+                    <ScreenSource as FrameSource>::width(s),
+                    <ScreenSource as FrameSource>::height(s),
+                )
+            })
+            .collect();
+        let (width, height, offsets) = tile_layout(&enc_dims);
+        let real_dims: Vec<(u32, u32)> = sources
+            .iter()
+            .map(|s| (s.real_width(), s.real_height()))
+            .collect();
+        let (real_width, real_height, _real_offsets) = tile_layout(&real_dims);
+        Ok(Self {
+            sources,
+            width,
+            height,
+            real_width,
+            real_height,
+            offsets,
+        })
+    }
+
+    /// Native combined width (sum of the monitors' native widths) - the
+    /// correct space for absolute mouse input, mirroring `ScreenSource`.
+    pub fn real_width(&self) -> u32 {
+        self.real_width
+    }
+    /// Native combined height (max of the monitors' native heights).
+    pub fn real_height(&self) -> u32 {
+        self.real_height
+    }
+}
+
+impl FrameSource for CompositeSource {
+    fn next_frame(&mut self, force_keyframe: bool) -> Result<Option<RawFrame>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        // Black canvas, fully opaque (alpha 255 everywhere, including the
+        // letterbox bars next to shorter tiles).
+        let mut canvas = vec![0u8; w * h * 4];
+        for px in canvas.chunks_mut(4) {
+            px[3] = 255;
+        }
+        let offsets = self.offsets.clone();
+        let mut any = false;
+        for (index, source) in self.sources.iter_mut().enumerate() {
+            let tile = match source.next_frame(force_keyframe) {
+                Ok(Some(tile)) => tile,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("CompositeSource: tile {index} failed (treating as missing): {e:#}");
+                    continue;
+                }
+            };
+            any = true;
+            let (off_x, off_y) = offsets.get(index).copied().unwrap_or((0, 0));
+            let (off_x, off_y) = (off_x as usize, off_y as usize);
+            let tile_w = tile.width as usize;
+            let tile_h = tile.height as usize;
+            // Only the part that fits inside the canvas is copied.
+            let copy_w = tile_w.min(w.saturating_sub(off_x));
+            if copy_w == 0 {
+                continue;
+            }
+            for row in 0..tile_h {
+                let dest_y = off_y + row;
+                if dest_y >= h {
+                    break;
+                }
+                let src_start = row * tile_w * 4;
+                let src_end = src_start + copy_w * 4;
+                if src_end > tile.rgba.len() {
+                    break;
+                }
+                let dest_start = (dest_y * w + off_x) * 4;
+                canvas[dest_start..dest_start + copy_w * 4]
+                    .copy_from_slice(&tile.rgba[src_start..src_end]);
+            }
+        }
+        if !any {
+            return Ok(None);
+        }
+        assert_eq!(canvas.len(), (self.width * self.height * 4) as usize);
+        Ok(Some(RawFrame::new(self.width, self.height, canvas)))
+    }
+    fn width(&self) -> u32 {
+        self.width
+    }
+    fn height(&self) -> u32 {
+        self.height
+    }
+}
+
 /// Real screen via scrap: persistent DXGI Desktop Duplication handle that
 /// only yields frames when the desktop changed (`WouldBlock` otherwise) —
 /// no polling, near-zero idle CPU, and the host sends nothing on a static
@@ -495,5 +652,37 @@ mod tests {
             }
             Err(_) => { /* headless machine without displays: graceful */ }
         }
+    }
+
+    #[test]
+    fn tile_layout_empty() {
+        assert_eq!(tile_layout(&[]), (0, 0, vec![]));
+    }
+
+    #[test]
+    fn tile_layout_single() {
+        assert_eq!(tile_layout(&[(1920, 1080)]), (1920, 1080, vec![(0, 0)]));
+    }
+
+    /// Two same-height tiles sit side by side; total width is the sum.
+    #[test]
+    fn tile_layout_two_same_height() {
+        assert_eq!(
+            tile_layout(&[(1920, 1080), (1920, 1080)]),
+            (3840, 1080, vec![(0, 0), (1920, 0)])
+        );
+    }
+
+    /// Tiles of different heights are vertically centered against the
+    /// tallest tile; widths accumulate left to right.
+    #[test]
+    fn tile_layout_different_heights_centered() {
+        let (w, h, offsets) = tile_layout(&[(1920, 1080), (1280, 720), (800, 1000)]);
+        assert_eq!(w, 1920 + 1280 + 800);
+        assert_eq!(h, 1080);
+        assert_eq!(offsets, vec![(0, 0), (1920, 180), (3200, 40)]);
+        // Odd height difference truncates toward zero (integer division).
+        let (_, _, offsets) = tile_layout(&[(100, 1081), (100, 720)]);
+        assert_eq!(offsets, vec![(0, 0), (100, 180)]);
     }
 }

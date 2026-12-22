@@ -36,6 +36,8 @@ public sealed partial class MainPage : Page
     private SoftwareBitmapSource? _cursorSbs;
     private Updater.UpdateInfo? _pendingUpdate;
     private string? _downloadedMsi;
+    private readonly Dictionary<string, (FileStream Stream, long Received)> _recvFiles =
+        new(StringComparer.OrdinalIgnoreCase);
     private bool _applyingMonitors;
     private DispatcherTimer? _clipTimer;
     private string? _lastClipboardText;
@@ -64,6 +66,8 @@ public sealed partial class MainPage : Page
         public string RelayServer { get; set; } = "";
         public string RelayCode { get; set; } = "";
         public bool PinRequired { get; set; }
+        public bool AllMonitors { get; set; }
+        public bool MicEnabled { get; set; }
     }
 
     public MainPage()
@@ -94,6 +98,8 @@ public sealed partial class MainPage : Page
                     InputRelayServer.Text = s.RelayServer ?? "";
                     InputRelayCode.Text = s.RelayCode ?? "";
                     TogglePin.IsOn = s.PinRequired;
+                    ToggleAllMonitors.IsOn = s.AllMonitors;
+                    ToggleMic.IsOn = s.MicEnabled;
                 }
             }
         }
@@ -115,6 +121,8 @@ public sealed partial class MainPage : Page
                 RelayServer = InputRelayServer.Text.Trim(),
                 RelayCode = InputRelayCode.Text.Trim(),
                 PinRequired = TogglePin.IsOn,
+                AllMonitors = ToggleAllMonitors.IsOn,
+                MicEnabled = ToggleMic.IsOn,
             };
             File.WriteAllText(SettingsPath, JsonSerializer.Serialize(s));
         }
@@ -161,6 +169,18 @@ public sealed partial class MainPage : Page
     }
 
     private void PinSetting_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsLoaded) return;
+        SaveSettings();
+    }
+
+    private void AllMonitorsSetting_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_settingsLoaded) return;
+        SaveSettings();
+    }
+
+    private void MicSetting_Changed(object sender, RoutedEventArgs e)
     {
         if (!_settingsLoaded) return;
         SaveSettings();
@@ -409,6 +429,7 @@ public sealed partial class MainPage : Page
                 psi.ArgumentList.Add("--monitor-index");
                 psi.ArgumentList.Add(monitorIndex.ToString());
             }
+            if (ToggleAllMonitors.IsOn) psi.ArgumentList.Add("--all-monitors");
             var (relaySrv, relayCode) = GetActiveRelay();
             if (relaySrv != null && relayCode != null)
             {
@@ -673,6 +694,7 @@ public sealed partial class MainPage : Page
             _session.MonitorsReceived += OnMonitorsReceived;
             _session.ClipboardReceived += OnClipboardReceived;
             _session.StatsReceived += OnStatsReceived;
+            _session.FileReceived += OnFileReceived;
             _session.LogLine += line => AppendLog("[backend] " + line);
             _session.SessionEnded += reason =>
                 DispatcherQueue.TryEnqueue(() => OnSessionEnded(reason));
@@ -684,7 +706,8 @@ public sealed partial class MainPage : Page
                 ToggleAudio.IsOn,
                 ToggleProtoV2.IsOn,
                 _lastRelaySrv,
-                _lastRelayCode);
+                _lastRelayCode,
+                ToggleMic.IsOn);
         }
         catch (Exception ex)
         {
@@ -768,6 +791,11 @@ public sealed partial class MainPage : Page
         RemoteCursorImage.Visibility = Visibility.Collapsed;
         FallbackCursor.Visibility = Visibility.Collapsed;
         CmbViewerMonitor.Items.Clear();
+        foreach (var entry in _recvFiles.Values)
+        {
+            try { entry.Stream.Dispose(); } catch { }
+        }
+        _recvFiles.Clear();
         ViewerStatsBorder.Visibility = Visibility.Collapsed;
         _lastStatsBytes = -1;
         _clipTimer?.Stop();
@@ -1020,6 +1048,105 @@ public sealed partial class MainPage : Page
     }
 
     private static bool _loggedCursor;
+
+    private void OnFileReceived(string json)
+    {
+        DispatcherQueue.TryEnqueue(() => ApplyFileMessage(json));
+    }
+
+    private void ApplyFileMessage(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var kind = root.TryGetProperty("kind", out var k) ? k.GetString() ?? "" : "";
+            var id = root.TryGetProperty("id", out var i) ? i.GetString() ?? "" : "";
+            if (kind == "begin")
+            {
+                var name = root.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                var safe = Path.GetFileName(name);
+                if (string.IsNullOrEmpty(safe) || safe == "." || safe == "..") return;
+                var dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Downloads", "ParsRust");
+                Directory.CreateDirectory(dir);
+                var stream = new FileStream(
+                    Path.Combine(dir, safe), FileMode.Create, FileAccess.Write, FileShare.None);
+                _recvFiles[id] = (stream, 0);
+                AppendLog($"[ui] datei-empfang start: {safe}");
+            }
+            else if (kind == "chunk")
+            {
+                if (!_recvFiles.TryGetValue(id, out var entry)) return;
+                var b64 = root.TryGetProperty("data_b64", out var d) ? d.GetString() ?? "" : "";
+                var bytes = Convert.FromBase64String(b64);
+                if (bytes.Length > 65536) return;
+                entry.Stream.Write(bytes, 0, bytes.Length);
+                _recvFiles[id] = (entry.Stream, entry.Received + bytes.Length);
+            }
+            else if (kind == "end")
+            {
+                if (_recvFiles.TryGetValue(id, out var entry))
+                {
+                    entry.Stream.Dispose();
+                    _recvFiles.Remove(id);
+                    AppendLog($"[ui] datei empfangen ({entry.Received} Byte)");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[ui] datei-empfang fehler: {ex.Message}");
+        }
+    }
+
+    private async void BtnSendFile_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FileOpenPicker();
+            picker.FileTypeFilter.Add("*");
+            try
+            {
+                var hwnd = ((App)Application.Current).WindowHandle;
+                if (hwnd != IntPtr.Zero)
+                    WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+            }
+            catch { }
+            var file = await picker.PickSingleFileAsync();
+            if (file == null) return;
+            var bytes = await File.ReadAllBytesAsync(file.Path);
+            var id = Guid.NewGuid().ToString("N")[..16];
+            SendFileJson(new Dictionary<string, object>
+            {
+                ["kind"] = "file_begin", ["id"] = id, ["name"] = file.Name,
+                ["size"] = bytes.Length, ["from_client"] = true,
+            });
+            const int chunkSize = 32 * 1024;
+            for (var off = 0; off < bytes.Length; off += chunkSize)
+            {
+                var n = Math.Min(chunkSize, bytes.Length - off);
+                SendFileJson(new Dictionary<string, object>
+                {
+                    ["kind"] = "file_chunk", ["id"] = id,
+                    ["data_b64"] = Convert.ToBase64String(bytes, off, n),
+                });
+            }
+            SendFileJson(new Dictionary<string, object>
+            {
+                ["kind"] = "file_end", ["id"] = id,
+            });
+            AppendLog($"[ui] datei gesendet: {file.Name} ({bytes.Length} Byte)");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[ui] datei senden fehlgeschlagen: {ex.Message}");
+        }
+    }
+
+    private void SendFileJson(Dictionary<string, object> obj)
+        => _session?.SendInput(JsonSerializer.Serialize(obj));
 
     private void OnClipboardReceived(string text)
     {

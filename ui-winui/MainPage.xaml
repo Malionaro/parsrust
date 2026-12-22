@@ -180,6 +180,9 @@
                                 <TextBlock Text="Optionen" Style="{StaticResource SectionTitleStyle}" />
                                 <ToggleSwitch x:Name="ToggleAudio" Header="Audio wiedergeben"
                                               IsOn="True" OffContent="Aus" OnContent="An" />
+                                <ToggleSwitch x:Name="ToggleMic" Header="Mikrofon durchreichen"
+                                              IsOn="False" OffContent="Aus" OnContent="An"
+                                              Toggled="MicSetting_Changed" />
                                 <ToggleSwitch x:Name="ToggleProtoV2" Header="Verschlüsseltes Protokoll v2 (Noise)"
                                               IsOn="True" OffContent="Aus" OnContent="An" />
                                 <TextBlock Text="Ohne v2 läuft der unverschlüsselte v1-Modus (nur vertrautes LAN)."
@@ -236,6 +239,9 @@
                                 <TextBlock Text="Aus = ohne PIN verbinden (nur vertrauenswürdiges Netz/VPN!)."
                                            Style="{StaticResource CaptionTextBlockStyle}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <ToggleSwitch x:Name="ToggleAllMonitors" Header="Alle Monitore gleichzeitig"
+                                              Toggled="AllMonitorsSetting_Changed"
+                                              IsOn="False" OffContent="Aus" OnContent="An" />
                                 <ToggleSwitch x:Name="ToggleAutoAccept" Header="Verbindungen automatisch annehmen (PIN genügt)"
                                               IsOn="True" OffContent="Aus" OnContent="An" />
                                 <TextBlock x:Name="TxtHostStatus" Text="Nicht aktiv"
@@ -361,6 +367,9 @@
                         <Slider x:Name="ViewerBitrateSlider" Minimum="1" Maximum="20" Width="150"
                                 ValueChanged="ViewerBitrateSlider_ValueChanged" />
                     </StackPanel>
+                    <Button x:Name="BtnSendFile" Content="Datei senden" VerticalAlignment="Center"
+                            ToolTipService.ToolTip="Datei an den Host senden (wird unter Downloads\\ParsRust gespeichert)"
+                            Click="BtnSendFile_Click" />
                 </StackPanel>
             </Border>
             <TextBlock x:Name="TxtViewerStatus" Margin="16" HorizontalAlignment="Left"

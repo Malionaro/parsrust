@@ -29,6 +29,8 @@ public sealed class BackendSession : IDisposable
     public event Action<string>? MonitorsReceived;
     /// Clipboard text received from the host (PARSRUST_CLIPBOARD line).
     public event Action<string>? ClipboardReceived;
+    /// File-transfer JSON from the host (PARSRUST_FILE line: begin/chunk/end).
+    public event Action<string>? FileReceived;
     /// Stream stats JSON from the host (PARSRUST_STATS line).
     public event Action<string>? StatsReceived;
     /// Raised when the pipe/backend goes away (not on intentional Stop()).
@@ -118,7 +120,7 @@ public sealed class BackendSession : IDisposable
     }
 
     public void StartClient(string host, string pin, int fps, int bitrateMbps, bool audio, bool protoV2,
-                            string? relayServer = null, string? relayCode = null)
+                            string? relayServer = null, string? relayCode = null, bool mic = false)
     {
         var backend = ResolveBackendPath();
         var pipeName = $"parsrust-ui-{Environment.ProcessId}";
@@ -148,6 +150,7 @@ public sealed class BackendSession : IDisposable
         psi.ArgumentList.Add("--bitrate-mbps"); psi.ArgumentList.Add(bitrateMbps.ToString());
         if (!audio) psi.ArgumentList.Add("--no-audio");
         if (!protoV2) psi.ArgumentList.Add("--no-proto-v2");
+        if (mic) psi.ArgumentList.Add("--mic");
         psi.ArgumentList.Add("--accept-host-key");
         psi.ArgumentList.Add("--frame-pipe"); psi.ArgumentList.Add(pipeName);
         psi.ArgumentList.Add("--input-stdin");
@@ -173,6 +176,11 @@ public sealed class BackendSession : IDisposable
                     {
                         LogLine?.Invoke(line);
                         StatsReceived?.Invoke(line["PARSRUST_STATS:".Length..]);
+                        continue;
+                    }
+                    if (line.StartsWith("PARSRUST_FILE:", StringComparison.Ordinal))
+                    {
+                        FileReceived?.Invoke(line["PARSRUST_FILE:".Length..]);
                         continue;
                     }
                     if (line.StartsWith("PARSRUST_CLIPBOARD:", StringComparison.Ordinal))

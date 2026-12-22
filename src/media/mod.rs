@@ -6,3 +6,4 @@ pub mod clipboard;
 pub mod codec;
 pub mod cursor;
 pub mod gamepad;
+pub mod mic;

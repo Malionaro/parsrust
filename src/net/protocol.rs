@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 47990;
@@ -102,6 +101,21 @@ pub enum ControlMsg {
     Clipboard {
         text: String,
     },
+    /// File transfer (bidirectional): announce a file. `from_client`
+    /// marks the direction (true = client -> host, false = host -> client).
+    FileBegin {
+        id: String,
+        name: String,
+        size: u64,
+        from_client: bool,
+    },
+    /// File transfer data chunk (raw bytes base64-encoded; senders use
+    /// 32 KiB raw chunks, receivers accept at most 64 KiB decoded).
+    FileChunk { id: String, data_b64: String },
+    /// File transfer finished for `id` (earlier chunks are complete).
+    FileEnd { id: String },
+    /// Client -> host microphone audio (Opus packet, base64), played on the host.
+    MicAudio { data_b64: String },
 }
 
 /// One capturable display as advertised by the host (`Monitors`).
@@ -199,6 +213,51 @@ pub fn write_msg<W: Write>(w: &mut W, msg: &ControlMsg) -> std::io::Result<()> {
     line.push('\n');
     w.write_all(line.as_bytes())?;
     w.flush()
+}
+
+/// Standard-alphabet base64 (padded) — shared by cursor bitmaps and file
+/// transfer chunks. Wraps the `base64` crate used elsewhere in the tree.
+pub fn b64_encode(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// Decode base64, tolerating embedded ASCII whitespace. Errors are plain
+/// strings so callers can log them on a single line.
+pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+/// Directory received files are written to: `%USERPROFILE%\Downloads\ParsRust`
+/// (fallback: relative `ParsRustReceived` when USERPROFILE is unset/empty).
+pub fn received_files_dir() -> std::path::PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return std::path::PathBuf::from(profile)
+                .join("Downloads")
+                .join("ParsRust");
+        }
+    }
+    std::path::PathBuf::from("ParsRustReceived")
+}
+
+/// Reduce a peer-supplied file name to a plain file name (`Path::file_name`):
+/// strips any directory components so a hostile/buggy sender cannot escape
+/// the receive directory. Returns None for empty/`.`/`..` names.
+pub fn sanitize_received_file_name(name: &str) -> Option<std::ffi::OsString> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let file_name = std::path::Path::new(trimmed).file_name()?;
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return None;
+    }
+    Some(file_name.to_os_string())
 }
 
 pub struct MsgReader<R: Read> {
@@ -1239,5 +1298,73 @@ mod tests {
         assert!(br_json.contains(r#""bitrate_mbps":20"#), "{br_json}");
         let br_back: ControlMsg = serde_json::from_str(&br_json).unwrap();
         assert!(matches!(br_back, ControlMsg::SetBitrate { bitrate_mbps: 20 }));
+    }
+
+    #[test]
+    fn file_transfer_msgs_serde_roundtrip() {
+        let begin = ControlMsg::FileBegin {
+            id: "0123456789abcdef".into(),
+            name: "report.pdf".into(),
+            size: 200_000,
+            from_client: false,
+        };
+        let json = serde_json::to_string(&begin).unwrap();
+        assert!(json.contains(r#""type":"file_begin""#), "{json}");
+        assert!(json.contains(r#""from_client":false"#), "{json}");
+        assert!(json.contains(r#""size":200000"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<ControlMsg>(&json).unwrap(),
+            ControlMsg::FileBegin { size: 200_000, from_client: false, .. }
+        ));
+
+        let chunk = ControlMsg::FileChunk {
+            id: "0123456789abcdef".into(),
+            data_b64: b64_encode(&[1, 2, 3, 250]),
+        };
+        let json = serde_json::to_string(&chunk).unwrap();
+        assert!(json.contains(r#""type":"file_chunk""#), "{json}");
+        match serde_json::from_str::<ControlMsg>(&json).unwrap() {
+            ControlMsg::FileChunk { id, data_b64 } => {
+                assert_eq!(id, "0123456789abcdef");
+                assert_eq!(b64_decode(&data_b64).unwrap(), vec![1, 2, 3, 250]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let end = ControlMsg::FileEnd { id: "0123456789abcdef".into() };
+        let json = serde_json::to_string(&end).unwrap();
+        assert!(json.contains(r#""type":"file_end""#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<ControlMsg>(&json).unwrap(),
+            ControlMsg::FileEnd { .. }
+        ));
+    }
+
+    #[test]
+    fn b64_helpers_roundtrip_and_reject_garbage() {
+        assert_eq!(b64_encode(b""), "");
+        assert_eq!(b64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello".to_vec());
+        // Whitespace tolerated, garbage rejected.
+        assert_eq!(b64_decode("aGVs bG8=\n").unwrap(), b"hello".to_vec());
+        assert!(b64_decode("!!not-base64!!").is_err());
+        // 32 KiB sender chunk roundtrips and stays under the TCP line cap.
+        let data: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let enc = b64_encode(&data);
+        assert!(enc.len() < MAX_TCP_LINE, "encoded chunk too long: {}", enc.len());
+        assert_eq!(b64_decode(&enc).unwrap(), data);
+    }
+
+    #[test]
+    fn sanitize_received_file_name_strips_directories() {
+        let f = |n: &str| sanitize_received_file_name(n).and_then(|s| s.into_string().ok());
+        assert_eq!(f("report.pdf").as_deref(), Some("report.pdf"));
+        assert_eq!(f(r"C:\evil\..\..\report.pdf").as_deref(), Some("report.pdf"));
+        assert_eq!(f("/etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(f(""), None);
+        assert_eq!(f("   "), None);
+        assert_eq!(f("."), None);
+        assert_eq!(f(".."), None);
+        assert_eq!(f(r"..\.."), None);
     }
 }

@@ -6,6 +6,9 @@ public partial class App : Application
 {
     private Window? _window;
 
+    public IntPtr WindowHandle =>
+        _window == null ? IntPtr.Zero : WinRT.Interop.WindowNative.GetWindowHandle(_window);
+
     public App()
     {
         InitializeComponent();
